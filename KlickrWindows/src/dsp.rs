@@ -13,6 +13,7 @@ use crate::velocity::{compute_gain, VelocityTier};
 pub const VOICE_COUNT: usize = 16;
 const MAX_BUFFER_SECONDS: u32 = 10;
 const MASTER_HEADROOM: f32 = 0.82; // ~-1.7 dB headroom before soft tanh limiter
+const OUTPUT_CEILING: f32 = 0.98; // ~-0.18 dBFS true-peak ceiling after tanh saturation
 const TILT_CUTOFF_HZ: f32 = 1200.0;
 
 /// Decoded interleaved stereo `f32` PCM buffer.
@@ -551,8 +552,8 @@ impl Mixer {
             // 1-pole tilt EQ (Thock <-> Clack). At tone == 0.0, low + high == sum cleanly.
             lp_l += alpha * (sum_l - lp_l);
             lp_r += alpha * (sum_r - lp_r);
-            let out_l = (lp_l * low_gain + (sum_l - lp_l) * high_gain).tanh();
-            let out_r = (lp_r * low_gain + (sum_r - lp_r) * high_gain).tanh();
+            let out_l = (lp_l * low_gain + (sum_l - lp_l) * high_gain).tanh() * OUTPUT_CEILING;
+            let out_r = (lp_r * low_gain + (sum_r - lp_r) * high_gain).tanh() * OUTPUT_CEILING;
 
             if channels == 1 || frame.len() < 2 {
                 frame[0] = (out_l + out_r) * 0.5;

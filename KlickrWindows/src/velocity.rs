@@ -151,11 +151,11 @@ impl VelocityClassifier {
                 let (tier, multiplier) = if score < 0.72 {
                     let progress = clamp01(score / 0.72);
                     (VelocityTier::Soft, 0.42 + progress * 0.14)
-                } else if score < 0.96 {
-                    let progress = clamp01((score - 0.72) / 0.24);
+                } else if score < 0.98 {
+                    let progress = clamp01((score - 0.72) / 0.26);
                     (VelocityTier::Medium, 0.64 + progress * 0.16)
                 } else if score < 1.18 {
-                    let progress = clamp01((score - 0.96) / 0.22);
+                    let progress = clamp01((score - 0.98) / 0.20);
                     (VelocityTier::Hard, 0.85 + progress * 0.13)
                 } else {
                     let progress = clamp01((score - 1.18) / 0.25);
