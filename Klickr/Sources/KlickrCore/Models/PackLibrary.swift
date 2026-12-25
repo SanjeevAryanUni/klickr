@@ -6,6 +6,7 @@ public enum PackLibraryError: LocalizedError, Equatable, Sendable {
     case invalidFolder(URL)
     case missingManifest
     case invalidManifest(String)
+    case unsupportedSchemaVersion(Int)
     case invalidPackID(String)
     case duplicatePackID(String)
     case builtInPackProtected(String)
@@ -26,6 +27,8 @@ public enum PackLibraryError: LocalizedError, Equatable, Sendable {
             return "This folder is missing a required manifest.json file."
         case .invalidManifest(let detail):
             return "The sound pack manifest.json is invalid: \(detail)"
+        case .unsupportedSchemaVersion(let version):
+            return "Unsupported sound pack schema version \(version). Klickr supports Schema v2 (or legacy folders without schemaVersion)."
         case .invalidPackID(let id):
             return "Invalid pack ID '\(id)'. Use 1–64 letters, numbers, hyphens, or underscores starting with a letter or number."
         case .duplicatePackID(let id):
@@ -35,7 +38,7 @@ public enum PackLibraryError: LocalizedError, Equatable, Sendable {
         case .packNotFound(let id):
             return "Custom sound pack '\(id)' was not found."
         case .tooManyFiles(let count, let limit):
-            return "Sound pack contains \(count) files, exceeding the limit of \(limit) files."
+            return "Sound pack contains \(count) files and folders, exceeding the limit of \(limit)."
         case .packTooLarge(let bytes, let limitBytes):
             let mb = Double(bytes) / (1024 * 1024)
             let limitMB = Double(limitBytes) / (1024 * 1024)
@@ -154,14 +157,20 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
             throw PackLibraryError.invalidManifest(error.localizedDescription)
         }
 
+        if let version = pack.schemaVersion, version != 2 {
+            throw PackLibraryError.unsupportedSchemaVersion(version)
+        }
+
         let trimmedID = pack.id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isValidPackID(trimmedID) else {
             throw PackLibraryError.invalidPackID(pack.id)
         }
-        if pack.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmedName = pack.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedName.isEmpty {
             throw PackLibraryError.invalidManifest("name must not be empty.")
         }
-        if pack.type.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmedType = pack.type.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedType.isEmpty {
             throw PackLibraryError.invalidManifest("type must not be empty.")
         }
 
@@ -172,14 +181,13 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
         }
 
         // Normalize id/name/type if whitespace was trimmed.
-        let originalID = pack.id
-        let needsManifestRewrite = (trimmedID != originalID)
+        let needsManifestRewrite = (trimmedID != pack.id) || (trimmedName != pack.name) || (trimmedType != pack.type)
         if needsManifestRewrite {
             pack = SoundPack(
                 schemaVersion: pack.schemaVersion,
                 id: trimmedID,
-                name: pack.name.trimmingCharacters(in: .whitespacesAndNewlines),
-                type: pack.type.trimmingCharacters(in: .whitespacesAndNewlines),
+                name: trimmedName,
+                type: trimmedType,
                 description: pack.description,
                 author: pack.author,
                 license: pack.license,
@@ -359,7 +367,7 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
             throw PackLibraryError.invalidFolder(root)
         }
 
-        var fileCount = 0
+        var entryCount = 0
         var totalBytes: Int64 = 0
 
         for case let entryURL as URL in enumerator {
@@ -374,16 +382,21 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
                 throw PackLibraryError.symlinkNotAllowed(entryURL.lastPathComponent)
             }
 
+            guard values.isRegularFile == true || values.isDirectory == true else {
+                throw PackLibraryError.invalidPath(entryURL.lastPathComponent)
+            }
+
             guard SoundPack.isStrictlyInside(entryURL, directory: root) else {
                 throw PackLibraryError.invalidPath(entryURL.lastPathComponent)
             }
 
-            if values.isRegularFile == true {
-                fileCount += 1
-                if fileCount > Self.maxImportFileCount {
-                    throw PackLibraryError.tooManyFiles(count: fileCount, limit: Self.maxImportFileCount)
-                }
+            // Count both directories and regular files to prevent empty-directory DoS.
+            entryCount += 1
+            if entryCount > Self.maxImportFileCount {
+                throw PackLibraryError.tooManyFiles(count: entryCount, limit: Self.maxImportFileCount)
+            }
 
+            if values.isRegularFile == true {
                 let size = Int64(values.fileSize ?? 0)
                 totalBytes += size
                 if totalBytes > Self.maxImportBytes {

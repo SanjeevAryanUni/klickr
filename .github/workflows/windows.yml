@@ -1,0 +1,58 @@
+name: Windows Build & Test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "KlickrWindows/**"
+      - "Klickr/Sources/KlickrCore/Resources/SoundPacks/**"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "KlickrWindows/**"
+      - "Klickr/Sources/KlickrCore/Resources/SoundPacks/**"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: KlickrWindows
+
+      - name: Run unit tests
+        run: cargo test --manifest-path KlickrWindows/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path KlickrWindows/Cargo.toml
+
+      - name: Package Klickr-Windows-x64.zip
+        shell: pwsh
+        run: |
+          $stage = "dist-windows/Klickr"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "KlickrWindows/target/release/klickr.exe" -Destination $stage
+          Copy-Item "Klickr/Sources/KlickrCore/Resources/SoundPacks" -Destination "$stage/SoundPacks" -Recurse
+          Copy-Item "CREDITS.md" -Destination $stage
+          Copy-Item "LICENSE" -Destination $stage
+          Copy-Item "KlickrWindows/README.md" -Destination "$stage/README.md"
+          Compress-Archive -Path "$stage/*" -DestinationPath "Klickr-Windows-x64.zip" -Force
+          $sizeMB = [math]::Round((Get-Item "KlickrWindows/target/release/klickr.exe").Length / 1MB, 2)
+          Write-Host "Built klickr.exe: ${sizeMB} MB"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Klickr-Windows-x64
+          path: Klickr-Windows-x64.zip
+          if-no-files-found: error

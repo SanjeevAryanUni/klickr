@@ -17,6 +17,11 @@ public struct FeelSettingsView: View {
             dynamicsCard
             keyBehaviorCard
         }
+        .onDisappear {
+            flashWorkItem?.cancel()
+            flashWorkItem = nil
+            recalibratedFlash = false
+        }
     }
 
     // MARK: - Velocity Mode
@@ -91,22 +96,26 @@ public struct FeelSettingsView: View {
     }
 
     private var liveForceMeter: some View {
-        let maxG = max(0.10, settings.hardThresholdG * 1.65)
-        let fraction = min(1.0, max(0.0, accelerometer.latestDeltaG / maxG))
-        let softPos = min(0.95, max(0.02, settings.softThresholdG / maxG))
-        let medPos = min(0.96, max(softPos + 0.02, settings.mediumThresholdG / maxG))
-        let hardPos = min(0.98, max(medPos + 0.02, settings.hardThresholdG / maxG))
+        let safeHard = settings.hardThresholdG.isFinite ? settings.hardThresholdG : AppSettings.defaultHardThresholdG
+        let safeMed = settings.mediumThresholdG.isFinite ? settings.mediumThresholdG : AppSettings.defaultMediumThresholdG
+        let safeSoft = settings.softThresholdG.isFinite ? settings.softThresholdG : AppSettings.defaultSoftThresholdG
+        let safeDelta = accelerometer.latestDeltaG.isFinite ? max(0.0, accelerometer.latestDeltaG) : 0.0
+        let maxG = max(0.10, safeHard * 1.65)
+        let fraction = maxG > 0 ? min(1.0, max(0.0, safeDelta / maxG)) : 0.0
+        let softPos = maxG > 0 ? min(0.95, max(0.02, safeSoft / maxG)) : 0.02
+        let medPos = maxG > 0 ? min(0.96, max(softPos + 0.02, safeMed / maxG)) : 0.25
+        let hardPos = maxG > 0 ? min(0.98, max(medPos + 0.02, safeHard / maxG)) : 0.6
 
         return VStack(spacing: 3) {
             GeometryReader { geo in
-                let w = geo.size.width
+                let w = max(0, geo.size.width)
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(Color.primary.opacity(0.08))
 
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(liveMeterColor)
-                        .frame(width: max(2, w * fraction))
+                        .frame(width: w > 0 ? max(2, w * fraction) : 0)
                         .animation(.easeOut(duration: 0.08), value: fraction)
 
                     // Threshold tick marks
@@ -117,7 +126,7 @@ public struct FeelSettingsView: View {
             }
             .frame(height: 8)
             .accessibilityLabel("Live impact force meter")
-            .accessibilityValue(String(format: "%.3f g", accelerometer.latestDeltaG))
+            .accessibilityValue(String(format: "%.3f g", safeDelta))
 
             HStack {
                 Text("0g")

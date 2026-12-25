@@ -103,7 +103,7 @@ public struct SoundPack: Identifiable, Codable, Hashable, Sendable {
 
     /// Performs lexical validation on a manifest-supplied relative path before filesystem access.
     public static func isSafeRelativePath(_ relativePath: String) -> Bool {
-        guard !relativePath.isEmpty else { return false }
+        guard !relativePath.isEmpty, relativePath != "." else { return false }
         if relativePath.contains("\0") || relativePath.contains("\\") {
             return false
         }

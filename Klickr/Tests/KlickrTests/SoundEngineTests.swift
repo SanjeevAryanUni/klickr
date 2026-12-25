@@ -76,6 +76,7 @@ final class SoundEngineTests: XCTestCase {
         // Persistence round-trip into a fresh instance
         let reloaded = AppSettings(userDefaults: defaults, managesSystemService: false)
         XCTAssertEqual(reloaded.snapshot(), settings.snapshot())
+        XCTAssertNil(reloaded.lastLaunchAtLoginError)
     }
 
     func testSoundEngineMuteMissingBufferAndPreviewIsolation() throws {
@@ -232,6 +233,47 @@ final class SoundEngineTests: XCTestCase {
                 return
             }
         }
+
+        // 4b. Empty-directory DoS rejected (> 200 subdirectories)
+        let manyDirsRoot = tempRoot.appendingPathComponent("too-many-dirs")
+        try fm.createDirectory(at: manyDirsRoot, withIntermediateDirectories: true)
+        for i in 0...PackLibrary.maxImportFileCount {
+            try fm.createDirectory(at: manyDirsRoot.appendingPathComponent("d\(i)"), withIntermediateDirectories: true)
+        }
+        XCTAssertThrowsError(try library.importCustomPack(from: manyDirsRoot)) { error in
+            guard case PackLibraryError.tooManyFiles = error else {
+                XCTFail("Expected tooManyFiles for empty directories, got \(error)")
+                return
+            }
+        }
+
+        // 4c. Unsupported schemaVersion rejected (1 and 3)
+        for unsupportedVersion in [1, 3] {
+            let badSchemaDir = tempRoot.appendingPathComponent("bad-schema-\(unsupportedVersion)")
+            try fm.createDirectory(at: badSchemaDir, withIntermediateDirectories: true)
+            let manifest = """
+            {
+              "schemaVersion": \(unsupportedVersion),
+              "id": "schema-test-\(unsupportedVersion)",
+              "name": "Bad Schema",
+              "type": "Linear",
+              "description": "Should fail",
+              "author": "Test",
+              "keyGroups": ["alpha"],
+              "sounds": { "press": { "alpha": ["press/a.wav"] } }
+            }
+            """
+            try Data(manifest.utf8).write(to: badSchemaDir.appendingPathComponent("manifest.json"))
+            XCTAssertThrowsError(try library.importCustomPack(from: badSchemaDir)) { error in
+                guard case PackLibraryError.unsupportedSchemaVersion(let v) = error, v == unsupportedVersion else {
+                    XCTFail("Expected unsupportedSchemaVersion(\(unsupportedVersion)), got \(error)")
+                    return
+                }
+            }
+        }
+
+        // 4d. Bare "." path rejected by SoundPack
+        XCTAssertFalse(SoundPack.isSafeRelativePath("."))
 
         // 5. Valid minimal custom pack imports, blocks duplicate ID, and removes cleanly
         let uniqueId = "klickr-unit-\(UUID().uuidString.prefix(8).lowercased())"

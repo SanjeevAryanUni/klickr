@@ -74,7 +74,19 @@ public final class AudioActivityMonitor: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Re-scans CoreAudio input devices and microphone activity immediately (e.g., after sleep/wake).
+    public func refreshNow() {
+        queue.async { [weak self] in
+            self?.refreshObservedDevicesOnQueue()
+        }
+    }
+
     private func setupListenersOnQueue() {
+        lock.lock()
+        let stillRunning = isRunning
+        lock.unlock()
+        guard stillRunning else { return }
+
         let systemObject = AudioObjectID(kAudioObjectSystemObject)
 
         let devicesBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
@@ -176,7 +188,9 @@ public final class AudioActivityMonitor: ObservableObject, @unchecked Sendable {
         guard stillRunning else { return }
 
         var anyActive = false
-        if let defaultInput = Self.fetchDefaultInputDeviceID(), Self.isDeviceRunningSomewhere(defaultInput) {
+        if let defaultInput = Self.fetchDefaultInputDeviceID(),
+           Self.hasInputChannels(defaultInput),
+           Self.isDeviceRunningSomewhere(defaultInput) {
             anyActive = true
         } else {
             for deviceID in devices where Self.isDeviceRunningSomewhere(deviceID) {

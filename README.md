@@ -1,7 +1,7 @@
 # Klickr
 
-> **Velocity-sensitive mechanical keyboard acoustics for macOS.**  
-> A native, open-source menu bar utility built with SwiftUI, CoreAudio, and `AVAudioEngine`.
+> **Velocity-sensitive mechanical keyboard acoustics for macOS and Windows.**  
+> Native, open-source menu bar / system tray utilities sharing 14 studio-recorded switch packs with zero keystroke logging.
 
 ---
 
@@ -22,6 +22,9 @@
   - Automatic pause inside secure password fields (`IsSecureEventInputEnabled()`).
   - Per-app exclusion list, modifier-key and held-key-repeat toggles, isolated pack previewing, custom pack import/removal, and Launch at Login (`SMAppService`).
 
+- **Silent In-Popover Testing (macOS)**: Typing while Klickr's popover is open to audition a selected sound pack routes printable keys silently so macOS never plays an alert beep (`NSBeep()`), while keeping search input, `⌘`/`⌃` shortcuts, `Tab` navigation, focused controls, and `Escape` dismissal working natively.
+- **Native Windows Companion (`KlickrWindows/`)**: Lightweight single-binary Rust app (`klickr.exe`, no WebView2) using `WH_KEYBOARD_LL`, `cpal` WASAPI shared-mode audio, a zero-allocation 16-voice stereo mixer, `Ctrl+Shift+M` global mute, read-only mic auto-mute, and a Win32 system tray menu. Shares `Klickr/Sources/KlickrCore/Resources/SoundPacks/` with zero asset duplication. See [KlickrWindows/README.md](KlickrWindows/README.md) for Windows build instructions and CI packaging (`.github/workflows/windows.yml`).
+
 ### Mode & Feature Comparison
 
 | Capability | Accelerometer | Adaptive Cadence | Fixed Medium |
@@ -32,6 +35,23 @@
 | g-force threshold calibration | Yes | Dimmed | Dimmed |
 | Upstroke release sounds | Yes (when pack provides them) | Yes | Yes |
 | Stereo panning & varispeed pitch | Yes | Yes | Yes |
+
+### Platform Feature Parity (macOS vs Windows)
+
+| Feature | macOS (`Klickr/`) | Windows (`KlickrWindows/`) |
+| --- | :---: | :---: |
+| Shared 14 Schema v2 sound packs (190 WAVs) | Yes | Yes (reused directly) |
+| Custom packs (`manifest.json` Schema v2) | Yes (`~/Library/Application Support/Klickr/SoundPacks`) | Yes (`%APPDATA%\Klickr\SoundPacks`) |
+| Hardware accelerometer impact sensing | Yes (Apple Silicon SPU) | No (not commonly exposed on Windows) |
+| Adaptive Cadence & Fixed Medium modes | Yes | Yes |
+| 16-voice stereo mixer, panning, pitch jitter, tilt EQ | Yes (`AVAudioEngine`) | Yes (pure Rust + `cpal` WASAPI) |
+| Subtle room reverb (`0%–25%`) | Yes | No |
+| Global mute hotkey | `⌘⇧M` | `Ctrl+Shift+M` |
+| Auto-mute when microphone active | Yes (read-only CoreAudio) | Yes (read-only ConsentStore registry) |
+| Per-app exclusions | Yes (bundle IDs) | Yes (executable names) |
+| Sleep/wake resilience & password-field pause | Yes (`didWake` + `IsSecureEventInputEnabled`) | N/A (`LLKHF_INJECTED` ignored) |
+| Launch at Login | Yes (`SMAppService`) | Yes (`HKCU\...\Run`) |
+| UI surface | SwiftUI menu bar popover | Win32 system tray menu |
 
 ---
 
@@ -170,6 +190,11 @@ haptyk/
 │   │       │                             # MenuBarIconRenderer
 │   │       └── Resources/SoundPacks/     # 14 Schema v2 packs + per-pack LICENSE files
 │   └── Tests/KlickrTests/                # XCTest suites (KeyGroup, Velocity, State, Assets, Engine)
+├── KlickrWindows/                        # Native Windows companion (Rust, no WebView2)
+│   ├── Cargo.toml                        # Dependencies & size-optimized release profile
+│   ├── README.md                         # Windows setup, config schema & parity notes
+│   └── src/                              # Cross-platform DSP/pack core + Win32 tray/hook/WASAPI
+├── .github/workflows/windows.yml         # windows-latest CI build, test & zip artifact
 └── scripts/
     ├── build_app.sh                      # Release build, signing, and --install script
     ├── build_soundpacks.py               # Audio normalization & Schema v2 QA pipeline

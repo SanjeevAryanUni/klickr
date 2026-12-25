@@ -32,6 +32,11 @@ __pycache__/
 .venv/
 venv/
 
+# Rust / Windows build artifacts
+KlickrWindows/target/
+*.exe
+*.zip
+
 # Video renders / local film workspace
 films/
 out/

@@ -85,6 +85,13 @@ public struct PopoverView: View {
                 lastNonZeroVolume = settings.volume
             }
         }
+        .onDisappear {
+            hintWorkItem?.cancel()
+            hintWorkItem = nil
+            releaseTestWorkItem?.cancel()
+            releaseTestWorkItem = nil
+            isTestingSound = false
+        }
         .onChange(of: settings.volume) { newValue in
             if newValue > 0.01 {
                 lastNonZeroVolume = newValue
@@ -564,6 +571,6 @@ public struct PopoverView: View {
     }
 
     private var shortVersionString: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.0"
     }
 }

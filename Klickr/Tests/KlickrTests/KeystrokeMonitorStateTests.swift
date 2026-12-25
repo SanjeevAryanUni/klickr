@@ -93,6 +93,19 @@ final class KeystrokeMonitorStateTests: XCTestCase {
         XCTAssertEqual(off, KeyEventDecision(phase: .press, shouldPlay: true, isRepeat: false))
     }
 
+    func testCapsLockInitialOnStateAndReset() {
+        var tracker = KeyStateTracker(initialModifierFlags: [.maskAlphaShift])
+
+        // First tap turns Caps Lock OFF and must still emit a discrete press.
+        let off = tracker.handleFlagsChanged(keyCode: 57, flags: [], playModifierKeys: true, releaseEnabled: true)
+        XCTAssertEqual(off, KeyEventDecision(phase: .press, shouldPlay: true, isRepeat: false))
+
+        // Resetting with Caps Lock already ON re-seeds previousModifierFlags cleanly.
+        tracker.reset(initialModifierFlags: [.maskAlphaShift])
+        let offAgain = tracker.handleFlagsChanged(keyCode: 57, flags: [], playModifierKeys: true, releaseEnabled: true)
+        XCTAssertEqual(offAgain, KeyEventDecision(phase: .press, shouldPlay: true, isRepeat: false))
+    }
+
     func testIsExcludedAppMatching() {
         let list = ["com.apple.Terminal", "us.zoom.xos"]
         XCTAssertTrue(KeystrokeMonitor.isExcludedApp(bundleId: "com.apple.Terminal", excludedBundleIds: list))

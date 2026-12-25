@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Combine
 import IOKit
 import IOKit.hid
@@ -163,20 +164,43 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
     private var observedSampleRateHz: Int = 0
     private var currentStatus: SensorStatus = .initializing
     private var liveTelemetryEnabled: Bool = false
+    private var lastDispatchedDeltaG: Double = 0.0
 
     private let lifecycleLock = NSLock()
     private var sensorThread: Thread?
     private var sensorRunLoop: CFRunLoop?
     private var hidDevice: IOHIDDevice?
     private var watchdogSource: DispatchSourceTimer?
+    private var wakeObserver: NSObjectProtocol?
     private var isRunning = false
     private var sensorGeneration: UInt64 = 0
     private var startTimestamp: TimeInterval = 0.0
     private var pendingPeakDeltaForUI: Double = 0.0
 
     private init() {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSystemWake()
+        }
         let snapshot = AppSettings.shared.snapshot()
         updatePowerState(isEnabled: snapshot.isEnabled, velocityMode: snapshot.velocityMode)
+    }
+
+    deinit {
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
+
+    /// Re-wakes the Apple Silicon SPU accelerometer driver after macOS sleep/wake when enabled.
+    public func handleSystemWake() {
+        let snapshot = AppSettings.shared.snapshot()
+        guard snapshot.isEnabled && snapshot.velocityMode == .accelerometer else { return }
+        stopWithStatus(.initializing)
+        start()
     }
 
     /// Enables or suppresses throttled main-thread `latestDeltaG` publishing (e.g., while popover is open).
@@ -263,9 +287,7 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
 
     private func stopWithStatus(_ reasonStatus: SensorStatus) {
         lifecycleLock.lock()
-        let wasRunning = isRunning
         isRunning = false
-        _ = wasRunning
         sensorGeneration &+= 1
         let timer = watchdogSource
         watchdogSource = nil
@@ -733,6 +755,14 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
     }
 
     private func publishDeltaG(_ delta: Double) {
+        stateLock.lock()
+        if delta == 0.0 && lastDispatchedDeltaG == 0.0 {
+            stateLock.unlock()
+            return
+        }
+        lastDispatchedDeltaG = delta
+        stateLock.unlock()
+
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.latestDeltaG = delta

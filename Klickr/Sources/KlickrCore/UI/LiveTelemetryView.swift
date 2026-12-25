@@ -110,6 +110,7 @@ public struct LiveTelemetryView: View {
         .onDisappear {
             resetWorkItem?.cancel()
             resetWorkItem = nil
+            pulseActive = false
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Live typing telemetry")

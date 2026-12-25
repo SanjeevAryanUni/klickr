@@ -45,6 +45,7 @@ public struct SoundPackPicker: View {
     var onVolumeZeroPreview: (() -> Void)?
 
     @ObservedObject private var settings = AppSettings.shared
+    @FocusState private var isSearchFocused: Bool
     @State private var searchText: String = ""
     @State private var selectedCategory: PackFilterCategory = .all
     @State private var importError: String?
@@ -178,6 +179,14 @@ public struct SoundPackPicker: View {
                 TextField("Search switches…", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11))
+                    .focused($isSearchFocused)
+                    .onExitCommand {
+                        if !searchText.isEmpty {
+                            searchText = ""
+                        } else {
+                            isSearchFocused = false
+                        }
+                    }
                     .accessibilityLabel("Search sound packs")
 
                 if !searchText.isEmpty {
@@ -267,8 +276,15 @@ public struct SoundPackPicker: View {
                             pack: pack,
                             isSelected: pack.id == selectedPackId,
                             onSelect: {
+                                if isSearchFocused {
+                                    isSearchFocused = false
+                                }
                                 selectedPackId = pack.id
                                 onSelect(pack)
+                                if settings.volume <= 0.001 {
+                                    onVolumeZeroPreview?()
+                                }
+                                SoundEngine.shared.preview(pack: pack)
                             },
                             onPreview: {
                                 if settings.volume <= 0.001 {
@@ -283,6 +299,10 @@ public struct SoundPackPicker: View {
                     }
                 }
             }
+        }
+        .onDisappear {
+            feedbackWorkItem?.cancel()
+            feedbackWorkItem = nil
         }
         .alert(
             "Remove Custom Pack?",
@@ -387,7 +407,10 @@ private struct SoundPackRow: View {
     var body: some View {
         HStack(spacing: 6) {
             // Primary real Button for selection — full keyboard & VoiceOver navigation.
-            Button(action: onSelect) {
+            Button {
+                onSelect()
+                triggerPreviewFlash()
+            } label: {
                 HStack(spacing: 9) {
                     ZStack {
                         Circle()
@@ -496,6 +519,11 @@ private struct SoundPackRow: View {
         )
         .onHover { hovering in
             isHovered = hovering
+        }
+        .onDisappear {
+            previewResetWork?.cancel()
+            previewResetWork = nil
+            isPreviewFlashing = false
         }
     }
 

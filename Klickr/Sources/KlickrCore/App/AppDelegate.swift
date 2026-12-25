@@ -12,6 +12,59 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
     private let navigationState = PopoverNavigationState()
     private var cancellables = Set<AnyCancellable>()
     private var activeObserver: NSObjectProtocol?
+    private var keyDownMonitor: Any?
+
+    public enum KeyDownAction: Equatable, Sendable {
+        case passThrough
+        case swallow
+        case closePopover
+    }
+
+    /// Pure routing policy for `keyDown` events inside Klickr's popover so typing to test
+    /// sound packs never falls through to `NSWindow.noResponder(for:)` (`NSBeep()`).
+    public static func keyDownAction(
+        keyCode: UInt16,
+        hasCommandOrControl: Bool,
+        isTextInputFocused: Bool,
+        isInteractiveControlFocused: Bool
+    ) -> KeyDownAction {
+        if hasCommandOrControl {
+            return .passThrough
+        }
+        if isTextInputFocused {
+            return .passThrough
+        }
+        if keyCode == 48 { // Tab — keyboard navigation
+            return .passThrough
+        }
+        if keyCode == 53 { // Escape — dismiss popover silently
+            return .closePopover
+        }
+        if isInteractiveControlFocused {
+            // Space (49), Return (36), Keypad Enter (76), Arrows (123–126)
+            switch keyCode {
+            case 49, 36, 76, 123, 124, 125, 126:
+                return .passThrough
+            default:
+                return .swallow
+            }
+        }
+        return .swallow
+    }
+
+    public static func shouldSwallowKeyDown(
+        keyCode: UInt16,
+        hasCommandOrControl: Bool,
+        isTextInputFocused: Bool,
+        isInteractiveControlFocused: Bool
+    ) -> Bool {
+        keyDownAction(
+            keyCode: keyCode,
+            hasCommandOrControl: hasCommandOrControl,
+            isTextInputFocused: isTextInputFocused,
+            isInteractiveControlFocused: isInteractiveControlFocused
+        ) != .passThrough
+    }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -69,6 +122,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        removeKeyDownMonitor()
         cancellables.removeAll()
         if let activeObserver {
             NotificationCenter.default.removeObserver(activeObserver)
@@ -102,10 +156,79 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
 
     public func popoverWillShow(_ notification: Notification) {
         AccelerometerReader.shared.setLiveTelemetryEnabled(true)
+        installKeyDownMonitor()
     }
 
     public func popoverDidClose(_ notification: Notification) {
+        removeKeyDownMonitor()
         AccelerometerReader.shared.setLiveTelemetryEnabled(false)
+    }
+
+    // MARK: - Popover Key-Down Swallow Monitor (prevents NSBeep while testing packs)
+
+    private func installKeyDownMonitor() {
+        guard keyDownMonitor == nil else { return }
+        keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let windowNumber = event.windowNumber
+            let keyCode = event.keyCode
+            let hasCommandOrControl = event.modifierFlags.contains(.command)
+                || event.modifierFlags.contains(.control)
+            let shouldConsume = MainActor.assumeIsolated {
+                self?.handleLocalKeyDown(
+                    windowNumber: windowNumber,
+                    keyCode: keyCode,
+                    hasCommandOrControl: hasCommandOrControl
+                ) ?? false
+            }
+            return shouldConsume ? nil : event
+        }
+    }
+
+    private func removeKeyDownMonitor() {
+        if let keyDownMonitor {
+            NSEvent.removeMonitor(keyDownMonitor)
+            self.keyDownMonitor = nil
+        }
+    }
+
+    private func handleLocalKeyDown(
+        windowNumber: Int,
+        keyCode: UInt16,
+        hasCommandOrControl: Bool
+    ) -> Bool {
+        guard let popover,
+              let popoverWindow = popover.contentViewController?.view.window,
+              popoverWindow.windowNumber == windowNumber else {
+            return false
+        }
+        let responder = popoverWindow.firstResponder
+        let action = Self.keyDownAction(
+            keyCode: keyCode,
+            hasCommandOrControl: hasCommandOrControl,
+            isTextInputFocused: Self.isTextInput(responder),
+            isInteractiveControlFocused: Self.isInteractiveControl(responder)
+        )
+        switch action {
+        case .passThrough:
+            return false
+        case .swallow:
+            return true
+        case .closePopover:
+            popover.performClose(nil)
+            return true
+        }
+    }
+
+    private static func isTextInput(_ responder: NSResponder?) -> Bool {
+        if let textView = responder as? NSTextView {
+            return textView.isEditable
+        }
+        return responder is NSTextField
+    }
+
+    private static func isInteractiveControl(_ responder: NSResponder?) -> Bool {
+        guard let control = responder as? NSControl else { return false }
+        return !(control is NSTextField)
     }
 
     // MARK: - Status Item & Popover Setup

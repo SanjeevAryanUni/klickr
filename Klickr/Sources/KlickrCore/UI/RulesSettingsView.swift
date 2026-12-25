@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -8,6 +9,7 @@ public struct RulesSettingsView: View {
     @ObservedObject private var packLibrary = PackLibrary.shared
 
     @State private var showingCreditsSheet = false
+    @State private var launchAtLoginNotice: String?
 
     public init() {}
 
@@ -149,17 +151,65 @@ public struct RulesSettingsView: View {
 
     private var systemCard: some View {
         SettingsCard(title: "SYSTEM") {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 Toggle("Launch Klickr at Login", isOn: $settings.launchAtLogin)
                     .font(.system(size: 11))
                     .toggleStyle(.switch)
                     .controlSize(.mini)
+                    .onChange(of: settings.launchAtLogin) { _ in
+                        evaluateLaunchAtLoginStatus()
+                    }
+                    .onChange(of: settings.lastLaunchAtLoginError) { _ in
+                        evaluateLaunchAtLoginStatus()
+                    }
 
-                Text("Synced with macOS Login Items. Install Klickr.app in Applications for best reliability.")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let notice = launchAtLoginNotice {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.orange)
+                        Text(notice)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if SMAppService.mainApp.status == .requiresApproval {
+                            Button("Open Login Items") {
+                                SMAppService.openSystemSettingsLoginItems()
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 9.5, weight: .semibold))
+                        }
+                    }
+                } else {
+                    Text("Synced with macOS Login Items. Install Klickr.app in Applications for best reliability.")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            .onAppear {
+                evaluateLaunchAtLoginStatus()
+            }
+        }
+    }
+
+    private func evaluateLaunchAtLoginStatus() {
+        if let error = settings.lastLaunchAtLoginError, !error.isEmpty {
+            launchAtLoginNotice = error
+            return
+        }
+        switch SMAppService.mainApp.status {
+        case .requiresApproval:
+            launchAtLoginNotice = "Approve Klickr in System Settings → Login Items."
+        case .notFound:
+            launchAtLoginNotice = settings.launchAtLogin
+                ? "Login item unavailable until Klickr.app is installed in Applications."
+                : nil
+        case .enabled, .notRegistered:
+            launchAtLoginNotice = nil
+        @unknown default:
+            launchAtLoginNotice = nil
         }
     }
 
@@ -245,7 +295,7 @@ public struct RulesSettingsView: View {
         let excluded = Set(settings.excludedBundleIds)
         var seen = Set<String>()
         return NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular }
+            .filter { $0.activationPolicy == .regular && !$0.isTerminated && $0.bundleURL != nil }
             .compactMap { app -> CandidateApp? in
                 guard let id = app.bundleIdentifier,
                       id != selfId,
@@ -296,7 +346,7 @@ public struct RulesSettingsView: View {
     }
 
     private var appVersionDisplay: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         if let build, !build.isEmpty {
             return "v\(version) (\(build))"
@@ -428,7 +478,7 @@ private struct CreditsSheetView: View {
                                 Spacer()
                             }
 
-                            Text("By \(pack.author)")
+                            Text(pack.author.isEmpty ? "Unknown author" : "By \(pack.author)")
                                 .font(.system(size: 9.5))
                                 .foregroundStyle(.secondary)
 

@@ -72,11 +72,13 @@ public struct KeyStateTracker: Sendable {
     private static let deviceRightOptionMask: UInt64  = 0x0000_0040
     private static let deviceRightControlMask: UInt64 = 0x0000_2000
 
-    public init() {}
+    public init(initialModifierFlags: CGEventFlags = []) {
+        self.previousModifierFlags = initialModifierFlags
+    }
 
-    public mutating func reset() {
+    public mutating func reset(initialModifierFlags: CGEventFlags = []) {
         pressedKeys.removeAll()
-        previousModifierFlags = []
+        previousModifierFlags = initialModifierFlags
     }
 
     public mutating func handleKeyDown(
@@ -206,8 +208,10 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var permissionRetryTimer: Timer?
+    private var secureInputPollTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
     private var workspaceObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
     private var appActiveObserver: NSObjectProtocol?
 
     private init() {}
@@ -266,6 +270,7 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
 
         let snapshot = AppSettings.shared.snapshot()
         AccelerometerReader.shared.updatePowerState(isEnabled: snapshot.isEnabled, velocityMode: snapshot.velocityMode)
+        resetTrackerState()
         updateFrontmostAppCache(NSWorkspace.shared.frontmostApplication)
         registerObservers()
         refreshPermissionsAndStatus()
@@ -280,8 +285,10 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         isStarted = false
         tapGeneration &+= 1
         let wsObs = workspaceObserver
+        let wkObs = wakeObserver
         let activeObs = appActiveObserver
         workspaceObserver = nil
+        wakeObserver = nil
         appActiveObserver = nil
         let runLoop = tapRunLoop
         tapRunLoop = nil
@@ -295,13 +302,19 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
             self.lifecycleLock.lock()
             let timer = self.permissionRetryTimer
             self.permissionRetryTimer = nil
+            let secureTimer = self.secureInputPollTimer
+            self.secureInputPollTimer = nil
             self.lifecycleLock.unlock()
             timer?.invalidate()
+            secureTimer?.invalidate()
             self.removeNSEventFallbacksOnMain()
             self.cancellables.removeAll()
         }
 
         if let obs = wsObs {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let obs = wkObs {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
         if let obs = activeObs {
@@ -396,6 +409,12 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
             break
         }
 
+        if nextStatus == .pausedSecureInput {
+            startSecureInputPollTimer()
+        } else {
+            stopSecureInputPollTimer()
+        }
+
         let listening = settings.isEnabled && (hasTap || hasFallback)
         publishState(status: nextStatus, isListening: listening, ax: ax, im: im)
     }
@@ -411,6 +430,14 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
             self?.refreshEffectiveStatus()
         }
 
+        let wkObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSystemWake()
+        }
+
         let activeObs = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -421,6 +448,7 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
 
         lifecycleLock.lock()
         workspaceObserver = wsObs
+        wakeObserver = wkObs
         appActiveObserver = activeObs
         lifecycleLock.unlock()
 
@@ -484,11 +512,71 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         stateLock.unlock()
     }
 
+    private func handleSystemWake() {
+        resetTrackerState()
+        updateFrontmostAppCache(NSWorkspace.shared.frontmostApplication)
+        AudioActivityMonitor.shared.refreshNow()
+        refreshPermissionsAndStatus()
+    }
+
     private func resetTrackerState() {
+        let currentFlags = Self.currentModifierFlags()
         stateLock.lock()
-        keyStateTracker.reset()
+        keyStateTracker.reset(initialModifierFlags: currentFlags)
         lastPressTierByKeyCode.removeAll()
         stateLock.unlock()
+    }
+
+    private func resetTrackerStateIfNeeded() {
+        let currentFlags = Self.currentModifierFlags()
+        stateLock.lock()
+        let needsReset = !keyStateTracker.pressedKeys.isEmpty || !lastPressTierByKeyCode.isEmpty
+        if needsReset {
+            keyStateTracker.reset(initialModifierFlags: currentFlags)
+            lastPressTierByKeyCode.removeAll()
+        }
+        stateLock.unlock()
+    }
+
+    private static func currentModifierFlags() -> CGEventFlags {
+        CGEventSource.flagsState(.hidSystemState)
+    }
+
+    private func startSecureInputPollTimer() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.lifecycleLock.lock()
+            let shouldStart = self.isStarted && self.secureInputPollTimer == nil
+            self.lifecycleLock.unlock()
+            guard shouldStart else { return }
+
+            let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                guard let self = self else { return }
+                if !IsSecureEventInputEnabled() {
+                    self.stopSecureInputPollTimer()
+                    self.refreshEffectiveStatus()
+                }
+            }
+
+            self.lifecycleLock.lock()
+            if self.isStarted && self.secureInputPollTimer == nil {
+                self.secureInputPollTimer = timer
+            } else {
+                timer.invalidate()
+            }
+            self.lifecycleLock.unlock()
+        }
+    }
+
+    private func stopSecureInputPollTimer() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.lifecycleLock.lock()
+            let timer = self.secureInputPollTimer
+            self.secureInputPollTimer = nil
+            self.lifecycleLock.unlock()
+            timer?.invalidate()
+        }
     }
 
     private func attemptStartEventTapThread() {
@@ -769,13 +857,13 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         stateLock.unlock()
 
         if settings.autoMuteOnMic && micInUse {
-            resetTrackerState()
+            resetTrackerStateIfNeeded()
             scheduleStatusRefreshIfNeeded(expected: .pausedMicActive)
             return
         }
 
         if IsSecureEventInputEnabled() {
-            resetTrackerState()
+            resetTrackerStateIfNeeded()
             scheduleStatusRefreshIfNeeded(expected: .pausedSecureInput)
             return
         }
@@ -786,7 +874,7 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         stateLock.unlock()
 
         if Self.isExcludedApp(bundleId: bundleId, excludedBundleIds: settings.excludedBundleIds) {
-            resetTrackerState()
+            resetTrackerStateIfNeeded()
             scheduleStatusRefreshIfNeeded(expected: .pausedExcludedApp(appName: appName))
             return
         }

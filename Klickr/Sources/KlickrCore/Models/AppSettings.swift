@@ -334,6 +334,8 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         }
     }
 
+    @Published public private(set) var lastLaunchAtLoginError: String? = nil
+
     public init(userDefaults: UserDefaults = .standard, managesSystemService: Bool? = nil) {
         self.defaults = userDefaults
         let shouldManageSystem = managesSystemService ?? (userDefaults === UserDefaults.standard)
@@ -460,11 +462,22 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
     public func syncLaunchAtLoginStatus() {
         guard managesSystemService else { return }
         let actual = Self.readSystemLaunchAtLogin()
+        let requiresApproval: Bool
+        if #available(macOS 13.0, *) {
+            requiresApproval = SMAppService.mainApp.status == .requiresApproval
+        } else {
+            requiresApproval = false
+        }
         let apply: @Sendable () -> Void = { [weak self] in
             guard let self = self else { return }
             self.isSyncingLaunchAtLogin = true
             self.launchAtLogin = actual
             self.isSyncingLaunchAtLogin = false
+            if actual {
+                self.lastLaunchAtLoginError = nil
+            } else if requiresApproval {
+                self.lastLaunchAtLoginError = "Approve Klickr in System Settings → General → Login Items."
+            }
         }
         if Thread.isMainThread {
             apply()
@@ -510,9 +523,15 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
                 } else {
                     try SMAppService.mainApp.unregister()
                 }
+                lastLaunchAtLoginError = nil
             } catch {
-                // Revert silently to actual OS registration state when registration fails (e.g. dev/unsigned binary).
-                let actual = Self.readSystemLaunchAtLogin()
+                let status = SMAppService.mainApp.status
+                if status == .requiresApproval {
+                    lastLaunchAtLoginError = "Approve Klickr in System Settings → General → Login Items."
+                } else {
+                    lastLaunchAtLoginError = "Could not update Launch at Login (\(error.localizedDescription))."
+                }
+                let actual = status == .enabled
                 if actual != launchAtLogin {
                     isSyncingLaunchAtLogin = true
                     launchAtLogin = actual

@@ -122,20 +122,15 @@ public final class SoundEngine: @unchecked Sendable {
             return !isTornDown && ready && engine.isRunning
         }
 
-        var hasValidHardwareRate: Bool {
-            lifecycleLock.lock()
-            defer { lifecycleLock.unlock() }
-            guard !isTornDown else { return false }
-            let rate = engine.outputNode.outputFormat(forBus: 0).sampleRate
-            return rate >= 8000 && rate <= 192000
-        }
-
         func hardwareSampleRate() -> Double? {
             lifecycleLock.lock()
             defer { lifecycleLock.unlock() }
             guard !isTornDown else { return nil }
-            let rate = engine.outputNode.outputFormat(forBus: 0).sampleRate
-            return (rate >= 8000 && rate <= 192000) ? rate : nil
+            let format = engine.outputNode.outputFormat(forBus: 0)
+            guard format.sampleRate >= 8000, format.sampleRate <= 192000, format.channelCount > 0 else {
+                return nil
+            }
+            return format.sampleRate
         }
 
         func setConfigObserver(_ observer: NSObjectProtocol?) {
@@ -260,6 +255,7 @@ public final class SoundEngine: @unchecked Sendable {
             ready = false
             let observer = configObserver
             configObserver = nil
+            previewPlayer.stop()
             resetVoiceStates()
             engine.stop()
             lifecycleLock.unlock()
@@ -517,6 +513,10 @@ public final class SoundEngine: @unchecked Sendable {
             self.stateLock.unlock()
 
             guard isLatestPreview, let currentGraph else { return }
+            guard currentGraph.canonicalFormat.sampleRate == buffer.format.sampleRate else {
+                // Sample rate changed during decode (e.g., Bluetooth HFP switch); skip stale-rate buffer without spuriously restarting.
+                return
+            }
             let latestVolume = Float(max(0.0, min(1.0, AppSettings.shared.snapshot().volume)))
             guard latestVolume > 0.001 else { return }
 
