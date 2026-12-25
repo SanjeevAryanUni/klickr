@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify sound packs
+        run: python3 scripts/build_soundpacks.py --verify-only
+
+      - name: Build (Release, strict concurrency)
+        working-directory: Klickr
+        run: swift build -c release -Xswiftc -strict-concurrency=complete
+
+      - name: Test
+        working-directory: Klickr
+        run: swift test

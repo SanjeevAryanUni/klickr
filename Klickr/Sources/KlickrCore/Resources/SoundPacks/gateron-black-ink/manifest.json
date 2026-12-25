@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 2,
+  "id": "gateron-black-ink",
+  "name": "Gateron Black Ink",
+  "type": "Linear",
+  "description": "Deep, muted smoky-housing linear with creamy bottom-out.",
+  "author": "Thomas Lai (kbsim)",
+  "license": "MIT",
+  "sourceURL": "https://github.com/tplai/kbsim",
+  "keyGroups": [
+    "alpha",
+    "modifier",
+    "space",
+    "enter",
+    "backspace"
+  ],
+  "sounds": {
+    "press": {
+      "alpha": [
+        "press/alpha_1.wav",
+        "press/alpha_2.wav",
+        "press/alpha_3.wav",
+        "press/alpha_4.wav"
+      ],
+      "modifier": [
+        "press/modifier.wav"
+      ],
+      "space": [
+        "press/space.wav"
+      ],
+      "enter": [
+        "press/enter.wav"
+      ],
+      "backspace": [
+        "press/backspace.wav"
+      ]
+    },
+    "release": {
+      "alpha": [
+        "release/alpha_1.wav"
+      ],
+      "modifier": [
+        "release/modifier.wav"
+      ],
+      "space": [
+        "release/space.wav"
+      ],
+      "enter": [
+        "release/enter.wav"
+      ],
+      "backspace": [
+        "release/backspace.wav"
+      ]
+    }
+  }
+}

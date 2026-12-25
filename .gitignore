@@ -1,0 +1,37 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+
+# Swift Package Manager & Xcode
+Klickr/.build/
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+*.xcuserdata/
+*.moved-aside
+
+# Built app bundles & installers
+*.app/
+*.dmg
+dist/
+
+# Logs & temporary files
+*.log
+*.tmp
+tmp/
+/tmp/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Video renders / local film workspace
+films/
+out/

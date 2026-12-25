@@ -1,0 +1,322 @@
+import AppKit
+import Combine
+import Foundation
+import SwiftUI
+
+@MainActor
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    public static weak var shared: AppDelegate?
+
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private let navigationState = PopoverNavigationState()
+    private var cancellables = Set<AnyCancellable>()
+    private var activeObserver: NSObjectProtocol?
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.shared = self
+
+        // 1. Load sound pack library once at startup.
+        PackLibrary.shared.reload()
+
+        // 2. Initialize audio, motion, and mic-activity engines.
+        _ = SoundEngine.shared
+        _ = AccelerometerReader.shared
+        AccelerometerReader.shared.setLiveTelemetryEnabled(false)
+        _ = AudioActivityMonitor.shared
+
+        // 3. Load initial selected pack (fallback to first available if saved pack vanished).
+        let settings = AppSettings.shared
+        let selectedPack = PackLibrary.shared.pack(withId: settings.selectedPackId)
+            ?? PackLibrary.shared.packs.first
+        if let pack = selectedPack {
+            if settings.selectedPackId != pack.id {
+                settings.selectedPackId = pack.id
+            }
+            SoundEngine.shared.loadPack(pack)
+        }
+        SoundEngine.shared.applyMixSettings(settings.snapshot())
+
+        // 4. Sync Launch at Login status with macOS Login Items.
+        settings.syncLaunchAtLoginStatus()
+
+        // 5. Start authoritative keystroke monitor.
+        KeystrokeMonitor.shared.start()
+
+        // 6. Register global mute hotkey (⌘⇧M).
+        registerGlobalMuteHotkey(enabled: settings.hotkeyEnabled)
+
+        // 7. Set up dynamic menu bar item and popover.
+        setupStatusBar()
+        bindReactiveUpdates()
+
+        // 8. Refresh permissions & login-item state whenever app regains focus.
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                KeystrokeMonitor.shared.refreshPermissionsAndStatus()
+                AppSettings.shared.syncLaunchAtLoginStatus()
+                self?.updateStatusItemAppearance()
+            }
+        }
+    }
+
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        cancellables.removeAll()
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+            self.activeObserver = nil
+        }
+        KeystrokeMonitor.shared.stop()
+        AccelerometerReader.shared.stop()
+        AudioActivityMonitor.shared.stop()
+        GlobalHotkey.shared.unregister()
+    }
+
+    /// Keeps the transient popover open while an `NSOpenPanel` modal runs.
+    public func withModalPanel(_ action: () -> Void) {
+        guard let popover else {
+            action()
+            return
+        }
+        let previousBehavior = popover.behavior
+        popover.behavior = .applicationDefined
+        defer {
+            popover.behavior = previousBehavior
+            if popover.isShown {
+                popover.contentViewController?.view.window?.makeKey()
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        action()
+    }
+
+    // MARK: - NSPopoverDelegate
+
+    public func popoverWillShow(_ notification: Notification) {
+        AccelerometerReader.shared.setLiveTelemetryEnabled(true)
+    }
+
+    public func popoverDidClose(_ notification: Notification) {
+        AccelerometerReader.shared.setLiveTelemetryEnabled(false)
+    }
+
+    // MARK: - Status Item & Popover Setup
+
+    private func setupStatusBar() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = item
+
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(handleStatusItemClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.imagePosition = .imageOnly
+        }
+
+        let popover = NSPopover()
+        popover.contentSize = NSSize(width: PopoverLayout.width, height: PopoverLayout.height)
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+        popover.contentViewController = NSHostingController(
+            rootView: PopoverView(navigation: navigationState)
+        )
+        self.popover = popover
+
+        updateStatusItemAppearance()
+    }
+
+    private func bindReactiveUpdates() {
+        let settings = AppSettings.shared
+
+        Publishers.CombineLatest3(
+            KeystrokeMonitor.shared.$status,
+            settings.$isEnabled,
+            AudioActivityMonitor.shared.$isMicrophoneInUse
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _, _, _ in
+            self?.updateStatusItemAppearance()
+        }
+        .store(in: &cancellables)
+
+        settings.$isEnabled
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { _ in
+                KeystrokeMonitor.shared.refreshEffectiveStatus()
+            }
+            .store(in: &cancellables)
+
+        settings.$hotkeyEnabled
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                self?.registerGlobalMuteHotkey(enabled: enabled)
+            }
+            .store(in: &cancellables)
+    }
+
+    private func registerGlobalMuteHotkey(enabled: Bool) {
+        GlobalHotkey.shared.registerMuteToggle(enabled: enabled) {
+            Task { @MainActor in
+                AppSettings.shared.isEnabled.toggle()
+            }
+        }
+    }
+
+    private func updateStatusItemAppearance() {
+        guard let button = statusItem?.button else { return }
+        let state = MenuBarIconState.from(
+            monitorStatus: KeystrokeMonitor.shared.status,
+            isEnabled: AppSettings.shared.isEnabled
+        )
+        let image = MenuBarIconRenderer.image(for: state)
+        button.image = image
+        button.toolTip = state.accessibilityDescription
+        button.setAccessibilityLabel(state.accessibilityDescription)
+    }
+
+    // MARK: - Interactions
+
+    @objc private func handleStatusItemClick(_ sender: AnyObject?) {
+        let event = NSApp.currentEvent
+        let isRightClick = event?.type == .rightMouseUp
+            || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
+
+        if isRightClick {
+            presentContextMenu()
+        } else {
+            togglePopover(sender)
+        }
+    }
+
+    private func togglePopover(_ sender: AnyObject?) {
+        guard let popover, let button = statusItem?.button else { return }
+
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            KeystrokeMonitor.shared.refreshPermissionsAndStatus()
+            showPopover(relativeTo: button)
+        }
+    }
+
+    private func showPopover(relativeTo button: NSStatusBarButton) {
+        guard let popover else { return }
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - Right-Click Context Menu
+
+    private func presentContextMenu() {
+        guard let button = statusItem?.button else { return }
+        popover?.performClose(nil)
+
+        let menu = NSMenu(title: "Klickr")
+        menu.autoenablesItems = false
+
+        let iconState = MenuBarIconState.from(
+            monitorStatus: KeystrokeMonitor.shared.status,
+            isEnabled: AppSettings.shared.isEnabled
+        )
+        let statusHeader = NSMenuItem(title: iconState.accessibilityDescription, action: nil, keyEquivalent: "")
+        statusHeader.isEnabled = false
+        menu.addItem(statusHeader)
+
+        menu.addItem(.separator())
+
+        let toggleTitle = AppSettings.shared.isEnabled ? "Mute Sounds" : "Resume Sounds"
+        let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleMuteFromMenu), keyEquivalent: "m")
+        toggleItem.keyEquivalentModifierMask = [.command, .shift]
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        // Sound pack submenu
+        let packMenuItem = NSMenuItem(title: "Sound Pack", action: nil, keyEquivalent: "")
+        let packSubmenu = NSMenu(title: "Sound Pack")
+        let selectedId = AppSettings.shared.selectedPackId
+        let packs = PackLibrary.shared.packs
+
+        if packs.isEmpty {
+            let emptyItem = NSMenuItem(title: "No packs available", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            packSubmenu.addItem(emptyItem)
+        } else {
+            for pack in packs {
+                let item = NSMenuItem(
+                    title: pack.name,
+                    action: #selector(selectPackFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = pack.id
+                item.state = (pack.id == selectedId) ? .on : .off
+                packSubmenu.addItem(item)
+            }
+        }
+        packMenuItem.submenu = packSubmenu
+        menu.addItem(packMenuItem)
+
+        menu.addItem(.separator())
+
+        let openItem = NSMenuItem(title: "Open Klickr", action: #selector(openPlayTabFromMenu), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let prefsItem = NSMenuItem(title: "Open Preferences…", action: #selector(openPreferencesFromMenu), keyEquivalent: ",")
+        prefsItem.target = self
+        menu.addItem(prefsItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "Quit Klickr", action: #selector(quitFromMenu), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+    }
+
+    @objc private func toggleMuteFromMenu() {
+        AppSettings.shared.isEnabled.toggle()
+    }
+
+    @objc private func selectPackFromMenu(_ sender: NSMenuItem) {
+        guard let packId = sender.representedObject as? String,
+              let pack = PackLibrary.shared.pack(withId: packId) else {
+            return
+        }
+        AppSettings.shared.selectedPackId = pack.id
+        SoundEngine.shared.loadPack(pack)
+    }
+
+    @objc private func openPlayTabFromMenu() {
+        navigationState.selectedTab = .play
+        if let button = statusItem?.button {
+            showPopover(relativeTo: button)
+        }
+    }
+
+    @objc private func openPreferencesFromMenu() {
+        navigationState.selectedTab = .feel
+        if let button = statusItem?.button {
+            showPopover(relativeTo: button)
+        }
+    }
+
+    @objc private func quitFromMenu() {
+        NSApplication.shared.terminate(nil)
+    }
+}

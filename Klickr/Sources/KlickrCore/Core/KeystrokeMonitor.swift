@@ -1,0 +1,933 @@
+import Foundation
+import AppKit
+import Carbon
+import CoreGraphics
+import Combine
+
+public struct KeystrokeTelemetry: Sendable {
+    public let keyGroup: KeyGroup
+    public let keyCode: UInt16
+    public let phase: KeyPhase
+    public let velocityTier: VelocityTier
+    public let volumeMultiplier: Double
+    public let impactG: Double?
+    public let timestamp: TimeInterval
+    public let sourceDescription: String
+
+    public init(
+        keyGroup: KeyGroup,
+        keyCode: UInt16,
+        phase: KeyPhase = .press,
+        velocityTier: VelocityTier,
+        volumeMultiplier: Double,
+        impactG: Double? = nil,
+        timestamp: TimeInterval,
+        sourceDescription: String
+    ) {
+        self.keyGroup = keyGroup
+        self.keyCode = keyCode
+        self.phase = phase
+        self.velocityTier = velocityTier
+        self.volumeMultiplier = volumeMultiplier
+        self.impactG = impactG
+        self.timestamp = timestamp
+        self.sourceDescription = sourceDescription
+    }
+}
+
+public enum MonitorStatus: Equatable, Sendable {
+    case active
+    case disabled
+    case pausedSecureInput
+    case pausedMicActive
+    case pausedExcludedApp(appName: String)
+    case permissionRequired(accessibility: Bool, inputMonitoring: Bool)
+    case error(String)
+}
+
+public struct KeyEventDecision: Equatable, Sendable {
+    public let phase: KeyPhase
+    public let shouldPlay: Bool
+    public let isRepeat: Bool
+
+    public init(phase: KeyPhase, shouldPlay: Bool, isRepeat: Bool) {
+        self.phase = phase
+        self.shouldPlay = shouldPlay
+        self.isRepeat = isRepeat
+    }
+}
+
+/// Pure, testable press/release/key-repeat state machine for normal and modifier keys.
+public struct KeyStateTracker: Sendable {
+    public private(set) var pressedKeys: Set<UInt16> = []
+    public private(set) var previousModifierFlags: CGEventFlags = []
+
+    // Standard macOS device-dependent modifier masks (IOLLEvent.h) for left/right disambiguation.
+    private static let deviceLeftControlMask: UInt64  = 0x0000_0001
+    private static let deviceLeftShiftMask: UInt64    = 0x0000_0002
+    private static let deviceRightShiftMask: UInt64   = 0x0000_0004
+    private static let deviceLeftCommandMask: UInt64  = 0x0000_0008
+    private static let deviceRightCommandMask: UInt64 = 0x0000_0010
+    private static let deviceLeftOptionMask: UInt64   = 0x0000_0020
+    private static let deviceRightOptionMask: UInt64  = 0x0000_0040
+    private static let deviceRightControlMask: UInt64 = 0x0000_2000
+
+    public init() {}
+
+    public mutating func reset() {
+        pressedKeys.removeAll()
+        previousModifierFlags = []
+    }
+
+    public mutating func handleKeyDown(
+        keyCode: UInt16,
+        isAutoRepeat: Bool,
+        playKeyRepeat: Bool
+    ) -> KeyEventDecision? {
+        let alreadyPressed = pressedKeys.contains(keyCode)
+        if isAutoRepeat || alreadyPressed {
+            guard playKeyRepeat else { return nil }
+            pressedKeys.insert(keyCode)
+            return KeyEventDecision(phase: .press, shouldPlay: true, isRepeat: true)
+        }
+
+        pressedKeys.insert(keyCode)
+        return KeyEventDecision(phase: .press, shouldPlay: true, isRepeat: false)
+    }
+
+    public mutating func handleKeyUp(
+        keyCode: UInt16,
+        releaseEnabled: Bool
+    ) -> KeyEventDecision? {
+        guard pressedKeys.remove(keyCode) != nil else { return nil }
+        return KeyEventDecision(phase: .release, shouldPlay: releaseEnabled, isRepeat: false)
+    }
+
+    public mutating func handleFlagsChanged(
+        keyCode: UInt16,
+        flags: CGEventFlags,
+        playModifierKeys: Bool,
+        releaseEnabled: Bool
+    ) -> KeyEventDecision? {
+        defer { previousModifierFlags = flags }
+
+        // Caps Lock toggles state on every tap, so each transition represents a discrete press.
+        if keyCode == 57 {
+            let changed = flags.contains(.maskAlphaShift) != previousModifierFlags.contains(.maskAlphaShift)
+            guard changed else { return nil }
+            return KeyEventDecision(phase: .press, shouldPlay: playModifierKeys, isRepeat: false)
+        }
+
+        guard let isDown = Self.modifierIsDown(keyCode: keyCode, flags: flags, previousFlags: previousModifierFlags) else {
+            return nil
+        }
+
+        if isDown {
+            let wasDown = pressedKeys.contains(keyCode)
+            guard !wasDown else { return nil }
+            pressedKeys.insert(keyCode)
+            return KeyEventDecision(phase: .press, shouldPlay: playModifierKeys, isRepeat: false)
+        } else {
+            guard pressedKeys.remove(keyCode) != nil else { return nil }
+            return KeyEventDecision(phase: .release, shouldPlay: playModifierKeys && releaseEnabled, isRepeat: false)
+        }
+    }
+
+    private static func modifierIsDown(
+        keyCode: UInt16,
+        flags: CGEventFlags,
+        previousFlags: CGEventFlags
+    ) -> Bool? {
+        let raw = flags.rawValue
+        let prevRaw = previousFlags.rawValue
+
+        let pair: (deviceMask: UInt64, pairMask: UInt64, genericFlag: CGEventFlags)?
+        switch keyCode {
+        case 56:
+            pair = (deviceLeftShiftMask, deviceLeftShiftMask | deviceRightShiftMask, .maskShift)
+        case 60:
+            pair = (deviceRightShiftMask, deviceLeftShiftMask | deviceRightShiftMask, .maskShift)
+        case 59:
+            pair = (deviceLeftControlMask, deviceLeftControlMask | deviceRightControlMask, .maskControl)
+        case 62:
+            pair = (deviceRightControlMask, deviceLeftControlMask | deviceRightControlMask, .maskControl)
+        case 58:
+            pair = (deviceLeftOptionMask, deviceLeftOptionMask | deviceRightOptionMask, .maskAlternate)
+        case 61:
+            pair = (deviceRightOptionMask, deviceLeftOptionMask | deviceRightOptionMask, .maskAlternate)
+        case 55:
+            pair = (deviceLeftCommandMask, deviceLeftCommandMask | deviceRightCommandMask, .maskCommand)
+        case 54:
+            pair = (deviceRightCommandMask, deviceLeftCommandMask | deviceRightCommandMask, .maskCommand)
+        case 63:
+            return flags.contains(.maskSecondaryFn)
+        default:
+            return nil
+        }
+
+        guard let spec = pair else { return nil }
+        let hasDeviceBits = ((raw | prevRaw) & spec.pairMask) != 0
+        if hasDeviceBits {
+            return (raw & spec.deviceMask) != 0
+        }
+        return flags.contains(spec.genericFlag)
+    }
+}
+
+public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
+    public static let shared = KeystrokeMonitor()
+
+    @Published public private(set) var status: MonitorStatus = .disabled
+    @Published public private(set) var isListening: Bool = false
+    @Published public private(set) var hasAccessibilityPermission: Bool = false
+    @Published public private(set) var hasInputMonitoringPermission: Bool = false
+
+    public let telemetrySubject = PassthroughSubject<KeystrokeTelemetry, Never>()
+
+    private let stateLock = NSLock()
+    private var keyStateTracker = KeyStateTracker()
+    private var lastPressTierByKeyCode: [UInt16: VelocityTier] = [:]
+    private var frontmostBundleId: String?
+    private var frontmostAppName: String = "Current App"
+    private var cachedStatus: MonitorStatus = .disabled
+    private var cachedListening = false
+    private var cachedMicInUse = false
+    private var cachedAXPermission = false
+    private var cachedIMPermission = false
+    private var tapErrorMessage: String?
+
+    private let lifecycleLock = NSLock()
+    private var isStarted = false
+    private var tapGeneration: UInt64 = 0
+    private var tapThread: Thread?
+    private var tapRunLoop: CFRunLoop?
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var permissionRetryTimer: Timer?
+    private var cancellables = Set<AnyCancellable>()
+    private var workspaceObserver: NSObjectProtocol?
+    private var appActiveObserver: NSObjectProtocol?
+
+    private init() {}
+
+    private static let axTrustedCheckOptionPromptKey = "AXTrustedCheckOptionPrompt"
+
+    public static func isAccessibilityGranted() -> Bool {
+        let options: NSDictionary = [axTrustedCheckOptionPromptKey: false]
+        return AXIsProcessTrustedWithOptions(options)
+    }
+
+    public static func isInputMonitoringGranted() -> Bool {
+        CGPreflightListenEventAccess()
+    }
+
+    public static func isPermissionGranted() -> Bool {
+        isAccessibilityGranted() && isInputMonitoringGranted()
+    }
+
+    public static func requestPermissions() {
+        let options: NSDictionary = [axTrustedCheckOptionPromptKey: true]
+        _ = AXIsProcessTrustedWithOptions(options)
+        _ = CGRequestListenEventAccess()
+        openAccessibilitySettings()
+    }
+
+    public static func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public static func openInputMonitoringSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public static func isExcludedApp(bundleId: String?, excludedBundleIds: [String]) -> Bool {
+        guard let bundleId = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleId.isEmpty else {
+            return false
+        }
+        return excludedBundleIds.contains(bundleId)
+    }
+
+    public func start() {
+        lifecycleLock.lock()
+        guard !isStarted else {
+            lifecycleLock.unlock()
+            refreshPermissionsAndStatus()
+            return
+        }
+        isStarted = true
+        lifecycleLock.unlock()
+
+        let snapshot = AppSettings.shared.snapshot()
+        AccelerometerReader.shared.updatePowerState(isEnabled: snapshot.isEnabled, velocityMode: snapshot.velocityMode)
+        updateFrontmostAppCache(NSWorkspace.shared.frontmostApplication)
+        registerObservers()
+        refreshPermissionsAndStatus()
+    }
+
+    public func stop() {
+        lifecycleLock.lock()
+        guard isStarted else {
+            lifecycleLock.unlock()
+            return
+        }
+        isStarted = false
+        tapGeneration &+= 1
+        let wsObs = workspaceObserver
+        let activeObs = appActiveObserver
+        workspaceObserver = nil
+        appActiveObserver = nil
+        let runLoop = tapRunLoop
+        tapRunLoop = nil
+        tapThread = nil
+        eventTap = nil
+        runLoopSource = nil
+        lifecycleLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.lifecycleLock.lock()
+            let timer = self.permissionRetryTimer
+            self.permissionRetryTimer = nil
+            self.lifecycleLock.unlock()
+            timer?.invalidate()
+            self.removeNSEventFallbacksOnMain()
+            self.cancellables.removeAll()
+        }
+
+        if let obs = wsObs {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let obs = activeObs {
+            NotificationCenter.default.removeObserver(obs)
+        }
+
+        if let runLoop = runLoop {
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
+                CFRunLoopStop(runLoop)
+            }
+            CFRunLoopWakeUp(runLoop)
+        }
+
+        stateLock.lock()
+        keyStateTracker.reset()
+        lastPressTierByKeyCode.removeAll()
+        tapErrorMessage = nil
+        let lastAX = cachedAXPermission
+        let lastIM = cachedIMPermission
+        stateLock.unlock()
+
+        publishState(status: .disabled, isListening: false, ax: lastAX, im: lastIM)
+    }
+
+    public func refreshPermissionsAndStatus() {
+        let ax = Self.isAccessibilityGranted()
+        let im = Self.isInputMonitoringGranted()
+
+        lifecycleLock.lock()
+        let started = isStarted
+        let hasTap = eventTap != nil
+        lifecycleLock.unlock()
+
+        if started && !hasTap {
+            attemptStartEventTapThread()
+        } else if hasTap {
+            stopPermissionRetryTimer()
+            ensureEventTapEnabled()
+        }
+
+        refreshEffectiveStatus(accessibilityOverride: ax, inputMonitoringOverride: im)
+    }
+
+    public func refreshEffectiveStatus() {
+        refreshEffectiveStatus(accessibilityOverride: nil, inputMonitoringOverride: nil)
+    }
+
+    private func refreshEffectiveStatus(
+        accessibilityOverride: Bool?,
+        inputMonitoringOverride: Bool?
+    ) {
+        let ax = accessibilityOverride ?? Self.isAccessibilityGranted()
+        let im = inputMonitoringOverride ?? Self.isInputMonitoringGranted()
+        let settings = AppSettings.shared.snapshot()
+
+        lifecycleLock.lock()
+        let hasTap = eventTap != nil
+        let hasFallback = globalMonitor != nil || localMonitor != nil
+        lifecycleLock.unlock()
+
+        stateLock.lock()
+        let bundleId = frontmostBundleId
+        let appName = frontmostAppName
+        let errorMessage = tapErrorMessage
+        let micInUse = cachedMicInUse
+        stateLock.unlock()
+
+        let micActive = settings.autoMuteOnMic && micInUse
+        let secureInput = IsSecureEventInputEnabled()
+
+        let nextStatus: MonitorStatus
+        if !settings.isEnabled {
+            nextStatus = .disabled
+        } else if let errorMessage = errorMessage, !hasTap && !hasFallback {
+            nextStatus = .error(errorMessage)
+        } else if !hasTap {
+            nextStatus = .permissionRequired(accessibility: ax, inputMonitoring: im)
+        } else if micActive {
+            nextStatus = .pausedMicActive
+        } else if secureInput {
+            nextStatus = .pausedSecureInput
+        } else if Self.isExcludedApp(bundleId: bundleId, excludedBundleIds: settings.excludedBundleIds) {
+            nextStatus = .pausedExcludedApp(appName: appName)
+        } else {
+            nextStatus = .active
+        }
+
+        switch nextStatus {
+        case .disabled, .pausedMicActive, .pausedSecureInput, .pausedExcludedApp:
+            resetTrackerState()
+        default:
+            break
+        }
+
+        let listening = settings.isEnabled && (hasTap || hasFallback)
+        publishState(status: nextStatus, isListening: listening, ax: ax, im: im)
+    }
+
+    private func registerObservers() {
+        let wsObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.updateFrontmostAppCache(app ?? NSWorkspace.shared.frontmostApplication)
+            self?.refreshEffectiveStatus()
+        }
+
+        let activeObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshPermissionsAndStatus()
+        }
+
+        lifecycleLock.lock()
+        workspaceObserver = wsObs
+        appActiveObserver = activeObs
+        lifecycleLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+
+            AudioActivityMonitor.shared.$isMicrophoneInUse
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] inUse in
+                    guard let self = self else { return }
+                    self.stateLock.lock()
+                    self.cachedMicInUse = inUse
+                    self.stateLock.unlock()
+                    self.refreshEffectiveStatus()
+                }
+                .store(in: &self.cancellables)
+
+            AppSettings.shared.$isEnabled
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] enabled in
+                    let snap = AppSettings.shared.snapshot()
+                    AccelerometerReader.shared.updatePowerState(isEnabled: enabled, velocityMode: snap.velocityMode)
+                    if !enabled {
+                        self?.resetTrackerState()
+                    }
+                    self?.refreshEffectiveStatus()
+                }
+                .store(in: &self.cancellables)
+
+            AppSettings.shared.$velocityMode
+                .dropFirst()
+                .receive(on: DispatchQueue.main)
+                .sink { mode in
+                    let snap = AppSettings.shared.snapshot()
+                    AccelerometerReader.shared.updatePowerState(isEnabled: snap.isEnabled, velocityMode: mode)
+                }
+                .store(in: &self.cancellables)
+
+            AppSettings.shared.$autoMuteOnMic
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.refreshEffectiveStatus()
+                }
+                .store(in: &self.cancellables)
+
+            AppSettings.shared.$excludedBundleIds
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.refreshEffectiveStatus()
+                }
+                .store(in: &self.cancellables)
+        }
+    }
+
+    private func updateFrontmostAppCache(_ app: NSRunningApplication?) {
+        let bundleId = app?.bundleIdentifier
+        let name = app?.localizedName ?? bundleId ?? "Current App"
+        stateLock.lock()
+        frontmostBundleId = bundleId
+        frontmostAppName = name
+        stateLock.unlock()
+    }
+
+    private func resetTrackerState() {
+        stateLock.lock()
+        keyStateTracker.reset()
+        lastPressTierByKeyCode.removeAll()
+        stateLock.unlock()
+    }
+
+    private func attemptStartEventTapThread() {
+        lifecycleLock.lock()
+        guard isStarted, eventTap == nil, tapThread == nil else {
+            lifecycleLock.unlock()
+            return
+        }
+
+        tapGeneration &+= 1
+        let generation = tapGeneration
+        let thread = Thread { [weak self] in
+            self?.runEventTapLoop(generation: generation)
+        }
+        thread.name = "com.klickr.keystroke-tap"
+        thread.qualityOfService = .userInteractive
+        tapThread = thread
+        lifecycleLock.unlock()
+
+        thread.start()
+    }
+
+    private func runEventTapLoop(generation: UInt64) {
+        autoreleasepool {
+            let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
+                | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+                | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+
+            let userInfo = Unmanaged.passUnretained(self).toOpaque()
+
+            guard let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .listenOnly,
+                eventsOfInterest: mask,
+                callback: { _, type, event, refcon -> Unmanaged<CGEvent>? in
+                    guard let refcon = refcon else {
+                        return Unmanaged.passUnretained(event)
+                    }
+                    let monitor = Unmanaged<KeystrokeMonitor>.fromOpaque(refcon).takeUnretainedValue()
+                    monitor.handleCGEvent(type: type, event: event)
+                    return Unmanaged.passUnretained(event)
+                },
+                userInfo: userInfo
+            ) else {
+                lifecycleLock.lock()
+                let isCurrent = isStarted && tapGeneration == generation
+                if isCurrent {
+                    tapThread = nil
+                }
+                lifecycleLock.unlock()
+
+                if isCurrent {
+                    installNSEventFallbacksIfNeeded()
+                    startPermissionRetryTimer()
+                    refreshEffectiveStatus()
+                }
+                return
+            }
+
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            guard let runLoop = CFRunLoopGetCurrent() else {
+                CGEvent.tapEnable(tap: tap, enable: false)
+                lifecycleLock.lock()
+                let isCurrent = isStarted && tapGeneration == generation
+                if isCurrent {
+                    tapThread = nil
+                }
+                lifecycleLock.unlock()
+                if isCurrent {
+                    stateLock.lock()
+                    tapErrorMessage = "Failed to initialize event tap run loop"
+                    stateLock.unlock()
+                    installNSEventFallbacksIfNeeded()
+                    refreshEffectiveStatus()
+                }
+                return
+            }
+
+            lifecycleLock.lock()
+            guard isStarted && tapGeneration == generation else {
+                lifecycleLock.unlock()
+                CGEvent.tapEnable(tap: tap, enable: false)
+                return
+            }
+            eventTap = tap
+            runLoopSource = source
+            tapRunLoop = runLoop
+            lifecycleLock.unlock()
+
+            stateLock.lock()
+            tapErrorMessage = nil
+            stateLock.unlock()
+
+            // Tear down any temporary NSEvent fallback as soon as the authoritative CGEventTap attaches.
+            DispatchQueue.main.async { [weak self] in
+                self?.removeNSEventFallbacksOnMain()
+            }
+            stopPermissionRetryTimer()
+
+            if let source = source {
+                CFRunLoopAddSource(runLoop, source, .commonModes)
+            }
+            CGEvent.tapEnable(tap: tap, enable: true)
+            refreshEffectiveStatus()
+
+            CFRunLoopRun()
+
+            // Always tear down this thread's own tap/source; only clear shared refs if still current.
+            CGEvent.tapEnable(tap: tap, enable: false)
+            if let source = source {
+                CFRunLoopRemoveSource(runLoop, source, .commonModes)
+            }
+            lifecycleLock.lock()
+            if tapGeneration == generation {
+                eventTap = nil
+                runLoopSource = nil
+                tapRunLoop = nil
+                tapThread = nil
+            }
+            lifecycleLock.unlock()
+        }
+    }
+
+    private func ensureEventTapEnabled() {
+        lifecycleLock.lock()
+        let tap = eventTap
+        lifecycleLock.unlock()
+
+        if let tap = tap, !CGEvent.tapIsEnabled(tap: tap) {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+    }
+
+    private func installNSEventFallbacksIfNeeded() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+
+            self.lifecycleLock.lock()
+            let shouldInstall = self.isStarted && self.eventTap == nil
+            let needsGlobal = self.globalMonitor == nil
+            let needsLocal = self.localMonitor == nil
+            self.lifecycleLock.unlock()
+
+            guard shouldInstall else { return }
+
+            let mask: NSEvent.EventTypeMask = [.keyDown, .keyUp, .flagsChanged]
+
+            if needsGlobal {
+                let gm = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+                    self?.handleNSEvent(event)
+                }
+                self.lifecycleLock.lock()
+                if self.eventTap == nil && self.isStarted {
+                    self.globalMonitor = gm
+                } else if let gm = gm {
+                    NSEvent.removeMonitor(gm)
+                }
+                self.lifecycleLock.unlock()
+            }
+
+            if needsLocal {
+                let lm = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+                    self?.handleNSEvent(event)
+                    return event
+                }
+                self.lifecycleLock.lock()
+                if self.eventTap == nil && self.isStarted {
+                    self.localMonitor = lm
+                } else if let lm = lm {
+                    NSEvent.removeMonitor(lm)
+                }
+                self.lifecycleLock.unlock()
+            }
+
+            self.refreshEffectiveStatus()
+        }
+    }
+
+    private func removeNSEventFallbacksOnMain() {
+        lifecycleLock.lock()
+        let gm = globalMonitor
+        let lm = localMonitor
+        globalMonitor = nil
+        localMonitor = nil
+        lifecycleLock.unlock()
+
+        if let gm = gm {
+            NSEvent.removeMonitor(gm)
+        }
+        if let lm = lm {
+            NSEvent.removeMonitor(lm)
+        }
+    }
+
+    private func startPermissionRetryTimer() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+
+            self.lifecycleLock.lock()
+            let shouldStart = self.isStarted && self.eventTap == nil && self.permissionRetryTimer == nil
+            self.lifecycleLock.unlock()
+            guard shouldStart else { return }
+
+            let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                self?.refreshPermissionsAndStatus()
+            }
+
+            self.lifecycleLock.lock()
+            if self.isStarted && self.eventTap == nil {
+                self.permissionRetryTimer = timer
+            } else {
+                timer.invalidate()
+            }
+            self.lifecycleLock.unlock()
+        }
+    }
+
+    private func stopPermissionRetryTimer() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.lifecycleLock.lock()
+            let timer = self.permissionRetryTimer
+            self.permissionRetryTimer = nil
+            self.lifecycleLock.unlock()
+            timer?.invalidate()
+        }
+    }
+
+    private func handleCGEvent(type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            ensureEventTapEnabled()
+            return
+        }
+
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) == 1
+        let flags = event.flags
+        let timestamp = ProcessInfo.processInfo.systemUptime
+
+        processEvent(type: type, keyCode: keyCode, isAutoRepeat: isAutoRepeat, flags: flags, timestamp: timestamp)
+    }
+
+    private func handleNSEvent(_ event: NSEvent) {
+        let type: CGEventType
+        let isAutoRepeat: Bool
+        switch event.type {
+        case .keyDown:
+            type = .keyDown
+            isAutoRepeat = event.isARepeat
+        case .keyUp:
+            type = .keyUp
+            isAutoRepeat = false
+        case .flagsChanged:
+            type = .flagsChanged
+            isAutoRepeat = false
+        default:
+            return
+        }
+
+        let cgFlags = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        processEvent(type: type, keyCode: event.keyCode, isAutoRepeat: isAutoRepeat, flags: cgFlags, timestamp: timestamp)
+    }
+
+    private func processEvent(
+        type: CGEventType,
+        keyCode: UInt16,
+        isAutoRepeat: Bool,
+        flags: CGEventFlags,
+        timestamp: TimeInterval
+    ) {
+        let settings = AppSettings.shared.snapshot()
+        guard settings.isEnabled else { return }
+
+        stateLock.lock()
+        let micInUse = cachedMicInUse
+        stateLock.unlock()
+
+        if settings.autoMuteOnMic && micInUse {
+            resetTrackerState()
+            scheduleStatusRefreshIfNeeded(expected: .pausedMicActive)
+            return
+        }
+
+        if IsSecureEventInputEnabled() {
+            resetTrackerState()
+            scheduleStatusRefreshIfNeeded(expected: .pausedSecureInput)
+            return
+        }
+
+        stateLock.lock()
+        let bundleId = frontmostBundleId
+        let appName = frontmostAppName
+        stateLock.unlock()
+
+        if Self.isExcludedApp(bundleId: bundleId, excludedBundleIds: settings.excludedBundleIds) {
+            resetTrackerState()
+            scheduleStatusRefreshIfNeeded(expected: .pausedExcludedApp(appName: appName))
+            return
+        }
+
+        stateLock.lock()
+        let decision: KeyEventDecision?
+        switch type {
+        case .keyDown:
+            decision = keyStateTracker.handleKeyDown(
+                keyCode: keyCode,
+                isAutoRepeat: isAutoRepeat,
+                playKeyRepeat: settings.playKeyRepeat
+            )
+        case .keyUp:
+            decision = keyStateTracker.handleKeyUp(
+                keyCode: keyCode,
+                releaseEnabled: settings.releaseEnabled
+            )
+        case .flagsChanged:
+            decision = keyStateTracker.handleFlagsChanged(
+                keyCode: keyCode,
+                flags: flags,
+                playModifierKeys: settings.playModifierKeys,
+                releaseEnabled: settings.releaseEnabled
+            )
+        default:
+            decision = nil
+        }
+
+        guard let decision = decision else {
+            stateLock.unlock()
+            return
+        }
+
+        let rememberedPressTier = (decision.phase == .release) ? lastPressTierByKeyCode.removeValue(forKey: keyCode) : nil
+        stateLock.unlock()
+
+        // If we previously paused in secure input or another app, restore active status immediately.
+        scheduleStatusRefreshIfNeeded(expected: .active)
+
+        guard decision.shouldPlay else { return }
+
+        let group = KeyGroup.from(keyCode: keyCode)
+
+        let tier: VelocityTier
+        let volumeMultiplier: Double
+        let impactG: Double?
+        let sourceDescription: String
+
+        if decision.phase == .press {
+            let result = VelocityClassifier.shared.classify(
+                timestamp: timestamp,
+                keyCode: keyCode,
+                keyGroup: group,
+                mode: settings.velocityMode,
+                settings: settings
+            )
+            tier = result.tier
+            volumeMultiplier = result.volumeMultiplier
+            impactG = result.impactG
+            sourceDescription = result.sourceDescription
+
+            stateLock.lock()
+            lastPressTierByKeyCode[keyCode] = tier
+            stateLock.unlock()
+        } else {
+            tier = rememberedPressTier ?? .medium
+            volumeMultiplier = 1.0
+            impactG = nil
+            sourceDescription = "Release"
+        }
+
+        SoundEngine.shared.play(
+            group: group,
+            phase: decision.phase,
+            tier: tier,
+            keyCode: keyCode,
+            volumeMultiplier: volumeMultiplier,
+            settings: settings
+        )
+
+        let telemetry = KeystrokeTelemetry(
+            keyGroup: group,
+            keyCode: keyCode,
+            phase: decision.phase,
+            velocityTier: tier,
+            volumeMultiplier: volumeMultiplier,
+            impactG: impactG,
+            timestamp: timestamp,
+            sourceDescription: sourceDescription
+        )
+
+        DispatchQueue.main.async { [weak self] in
+            self?.telemetrySubject.send(telemetry)
+        }
+    }
+
+    private func scheduleStatusRefreshIfNeeded(expected: MonitorStatus) {
+        stateLock.lock()
+        let current = cachedStatus
+        stateLock.unlock()
+
+        guard current != expected else { return }
+        if case .permissionRequired = current, expected == .active {
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshEffectiveStatus()
+        }
+    }
+
+    private func publishState(status nextStatus: MonitorStatus, isListening nextListening: Bool, ax: Bool, im: Bool) {
+        stateLock.lock()
+        let changed = cachedStatus != nextStatus
+            || cachedListening != nextListening
+            || cachedAXPermission != ax
+            || cachedIMPermission != im
+        guard changed else {
+            stateLock.unlock()
+            return
+        }
+        cachedStatus = nextStatus
+        cachedListening = nextListening
+        cachedAXPermission = ax
+        cachedIMPermission = im
+        stateLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.hasAccessibilityPermission != ax {
+                self.hasAccessibilityPermission = ax
+            }
+            if self.hasInputMonitoringPermission != im {
+                self.hasInputMonitoringPermission = im
+            }
+            if self.isListening != nextListening {
+                self.isListening = nextListening
+            }
+            if self.status != nextStatus {
+                self.status = nextStatus
+            }
+        }
+    }
+}

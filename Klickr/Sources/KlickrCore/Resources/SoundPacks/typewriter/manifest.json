@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 2,
+  "id": "typewriter",
+  "name": "1960s Typewriter",
+  "type": "Vintage",
+  "description": "Authentic 1960s mechanical typewriter strike with carriage return.",
+  "author": "Spring_Tide (Freesound) via neo-typewriter-sounds",
+  "license": "CC0-1.0",
+  "sourceURL": "https://freesound.org/s/259498/",
+  "keyGroups": [
+    "alpha",
+    "modifier",
+    "space",
+    "enter",
+    "backspace"
+  ],
+  "sounds": {
+    "press": {
+      "alpha": [
+        "press/alpha_1.wav",
+        "press/alpha_2.wav",
+        "press/alpha_3.wav",
+        "press/alpha_4.wav"
+      ],
+      "modifier": [
+        "press/modifier.wav"
+      ],
+      "space": [
+        "press/space.wav"
+      ],
+      "enter": [
+        "press/enter.wav"
+      ],
+      "backspace": [
+        "press/backspace.wav"
+      ]
+    }
+  }
+}
