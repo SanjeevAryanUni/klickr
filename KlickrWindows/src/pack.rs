@@ -110,7 +110,7 @@ impl SoundPack {
             },
         };
 
-        for candidate in lookup_keys(group, phase) {
+        for &candidate in lookup_keys(group, phase) {
             let Some(rel_paths) = mapping.get(candidate) else {
                 continue;
             };
