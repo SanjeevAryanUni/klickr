@@ -1,0 +1,174 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::mic_parse::{is_alsa_capture_running, is_capture_pcm_dir_name, is_wpctl_capture_active};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const PROC_ASOUND: &str = "/proc/asound";
+
+/// Polls ALSA kernel status and PipeWire `wpctl status` (strictly read-only)
+/// to detect when any application is actively capturing from a microphone.
+pub struct MicMonitor {
+    stop_flag: Arc<AtomicBool>,
+    wake_signal: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MicMonitor {
+    pub fn start(
+        mic_active: Arc<AtomicBool>,
+        on_change: Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> Self {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let wake_signal = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let thread_stop = Arc::clone(&stop_flag);
+        let thread_wake = Arc::clone(&wake_signal);
+
+        let handle = thread::Builder::new()
+            .name("klickr-mic-monitor".to_string())
+            .spawn(move || {
+                let mut last_state = is_any_mic_active();
+                mic_active.store(last_state, Ordering::Release);
+                if last_state {
+                    on_change(true);
+                }
+
+                while !thread_stop.load(Ordering::Acquire) {
+                    let (lock, cvar) = &*thread_wake;
+                    if let Ok(guard) = lock.lock() {
+                        if !*guard && !thread_stop.load(Ordering::Acquire) {
+                            let _ = cvar.wait_timeout(guard, POLL_INTERVAL);
+                        }
+                    }
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    let current = is_any_mic_active();
+                    if current != last_state {
+                        last_state = current;
+                        mic_active.store(current, Ordering::Release);
+                        on_change(current);
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            stop_flag,
+            wake_signal,
+            handle,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.wake_signal;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MicMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Checks `/proc/asound/card*/pcm*c/sub*/status` first, then `wpctl status`.
+pub fn is_any_mic_active() -> bool {
+    is_mic_active_alsa() || is_mic_active_wpctl()
+}
+
+pub fn is_mic_active_alsa() -> bool {
+    let Ok(cards) = fs::read_dir(PROC_ASOUND) else {
+        return false;
+    };
+    for card in cards.flatten() {
+        let card_name = card.file_name();
+        let Some(name) = card_name.to_str() else {
+            continue;
+        };
+        // Skip alias symlinks (e.g. `PCH -> card0`) and match only real `card<N>` dirs.
+        if !(name.starts_with("card")
+            && name.len() > 4
+            && name[4..].bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(pcms) = fs::read_dir(card.path()) else {
+            continue;
+        };
+        for pcm in pcms.flatten() {
+            let pcm_name = pcm.file_name();
+            let Some(pcm_str) = pcm_name.to_str() else {
+                continue;
+            };
+            if !is_capture_pcm_dir_name(pcm_str) {
+                continue;
+            }
+            let Ok(subs) = fs::read_dir(pcm.path()) else {
+                continue;
+            };
+            for sub in subs.flatten() {
+                let sub_name = sub.file_name();
+                let Some(sub_str) = sub_name.to_str() else {
+                    continue;
+                };
+                if !sub_str.starts_with("sub") {
+                    continue;
+                }
+                let status_path = sub.path().join("status");
+                if let Ok(text) = fs::read_to_string(&status_path) {
+                    if is_alsa_capture_running(&text) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn probe_wpctl_status() -> Option<String> {
+    let output = Command::new("wpctl")
+        .arg("status")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn is_mic_active_wpctl() -> bool {
+    probe_wpctl_status()
+        .map(|text| is_wpctl_capture_active(&text))
+        .unwrap_or(false)
+}
+
+/// Returns `(has_proc_asound, has_wpctl, mic_currently_active)` for `--doctor`.
+pub fn availability_summary() -> (bool, bool, bool) {
+    let has_alsa = Path::new(PROC_ASOUND).is_dir();
+    let wpctl_out = probe_wpctl_status();
+    let has_wpctl = wpctl_out.is_some();
+    let alsa_active = has_alsa && is_mic_active_alsa();
+    let wpctl_active = wpctl_out
+        .as_deref()
+        .map(is_wpctl_capture_active)
+        .unwrap_or(false);
+    (has_alsa, has_wpctl, alsa_active || wpctl_active)
+}

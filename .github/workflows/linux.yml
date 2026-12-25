@@ -1,0 +1,46 @@
+name: Linux Build & Test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "KlickrLinux/**"
+      - "KlickrWindows/src/*.rs"
+      - "KlickrWindows/Cargo.toml"
+      - "Klickr/Sources/KlickrCore/Resources/SoundPacks/**"
+      - ".github/workflows/linux.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "KlickrLinux/**"
+      - "KlickrWindows/src/*.rs"
+      - "KlickrWindows/Cargo.toml"
+      - "Klickr/Sources/KlickrCore/Resources/SoundPacks/**"
+      - ".github/workflows/linux.yml"
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: KlickrLinux
+
+      - name: Run unit tests
+        run: cargo test --manifest-path KlickrLinux/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path KlickrLinux/Cargo.toml

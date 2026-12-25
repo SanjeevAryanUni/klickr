@@ -1,0 +1,194 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify sound packs
+        run: python3 scripts/build_soundpacks.py --verify-only
+
+      - name: Build and ad-hoc sign Klickr.app
+        env:
+          SIGN_IDENTITY: "-"
+        run: ./scripts/build_app.sh
+
+      - name: Verify app bundle signature
+        run: codesign --verify --deep --strict -vv Klickr.app
+
+      - name: Package Klickr-macOS-arm64.zip
+        run: ditto -c -k --keepParent Klickr.app Klickr-macOS-arm64.zip
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Klickr-macOS-arm64
+          path: Klickr-macOS-arm64.zip
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: KlickrWindows
+
+      - name: Run unit tests
+        run: cargo test --manifest-path KlickrWindows/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path KlickrWindows/Cargo.toml
+
+      - name: Package Klickr-Windows-x64.zip
+        shell: pwsh
+        run: |
+          $stage = "dist-windows/Klickr"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "KlickrWindows/target/release/klickr.exe" -Destination $stage
+          Copy-Item "Klickr/Sources/KlickrCore/Resources/SoundPacks" -Destination "$stage/SoundPacks" -Recurse
+          Copy-Item "CREDITS.md" -Destination $stage
+          Copy-Item "LICENSE" -Destination $stage
+          Copy-Item "KlickrWindows/README.md" -Destination "$stage/README.md"
+          Compress-Archive -Path "$stage/*" -DestinationPath "Klickr-Windows-x64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Klickr-Windows-x64
+          path: Klickr-Windows-x64.zip
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" == v* ]]; then
+            RAW_VERSION="${REF_NAME#v}"
+          else
+            RAW_VERSION="2.0.0"
+          fi
+          RPM_VERSION="$(printf '%s' "$RAW_VERSION" | tr '-' '~')"
+          echo "raw_version=${RAW_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "rpm_version=${RPM_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config rpm
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: KlickrLinux
+
+      - name: Run unit tests
+        run: cargo test --manifest-path KlickrLinux/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path KlickrLinux/Cargo.toml
+
+      - name: Package klickr-linux-x86_64.tar.gz
+        run: |
+          mkdir -p dist-linux
+          cp KlickrLinux/target/release/klickr dist-linux/klickr
+          chmod 0755 dist-linux/klickr
+          cp -a Klickr/Sources/KlickrCore/Resources/SoundPacks dist-linux/SoundPacks
+          cp CREDITS.md LICENSE dist-linux/
+          cp KlickrLinux/README.md dist-linux/README.md
+          tar -C dist-linux -czf klickr-linux-x86_64.tar.gz klickr SoundPacks CREDITS.md LICENSE README.md
+
+      - name: Build and verify RPM package
+        env:
+          RPM_VERSION: ${{ steps.meta.outputs.rpm_version }}
+        run: |
+          chmod +x packaging/build_rpm.sh
+          ./packaging/build_rpm.sh \
+            --version "$RPM_VERSION" \
+            --bin KlickrLinux/target/release/klickr \
+            --out-dir dist-rpm
+          rpm -qpl "dist-rpm/klickr-${RPM_VERSION}-1.x86_64.rpm"
+
+      - name: Upload Linux tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: klickr-linux-x86_64
+          path: klickr-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+      - name: Upload Linux RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: klickr-linux-rpm
+          path: dist-rpm/klickr-*-1.x86_64.rpm
+          if-no-files-found: error
+
+  publish-release:
+    runs-on: ubuntu-24.04
+    needs: [build-macos, build-windows, build-linux]
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum \
+            Klickr-macOS-arm64.zip \
+            Klickr-Windows-x64.zip \
+            klickr-linux-x86_64.tar.gz \
+            klickr-*-1.x86_64.rpm \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: klickr-release-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/Klickr-macOS-arm64.zip
+            release-assets/Klickr-Windows-x64.zip
+            release-assets/klickr-linux-x86_64.tar.gz
+            release-assets/klickr-*-1.x86_64.rpm
+            release-assets/SHA256SUMS.txt

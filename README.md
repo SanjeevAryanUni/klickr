@@ -1,7 +1,7 @@
 # Klickr
 
-> **Velocity-sensitive mechanical keyboard acoustics for macOS and Windows.**  
-> Native, open-source menu bar / system tray utilities sharing 14 studio-recorded switch packs with zero keystroke logging.
+> **Velocity-sensitive mechanical keyboard acoustics for macOS, Windows, and Linux/Fedora.**  
+> Native, open-source utilities sharing 14 studio-recorded switch packs with zero keystroke logging.
 
 ---
 
@@ -24,6 +24,7 @@
 
 - **Silent In-Popover Testing (macOS)**: Typing while Klickr's popover is open to audition a selected sound pack routes printable keys silently so macOS never plays an alert beep (`NSBeep()`), while keeping search input, `⌘`/`⌃` shortcuts, `Tab` navigation, focused controls, and `Escape` dismissal working natively.
 - **Native Windows Companion (`KlickrWindows/`)**: Lightweight single-binary Rust app (`klickr.exe`, no WebView2) using `WH_KEYBOARD_LL`, `cpal` WASAPI shared-mode audio, a zero-allocation 16-voice stereo mixer, `Ctrl+Shift+M` global mute, read-only mic auto-mute, and a Win32 system tray menu. Shares `Klickr/Sources/KlickrCore/Resources/SoundPacks/` with zero asset duplication. See [KlickrWindows/README.md](KlickrWindows/README.md) for Windows build instructions and CI packaging (`.github/workflows/windows.yml`).
+- **Native Linux / Fedora Companion (`KlickrLinux/`)**: Wayland-native Rust daemon (`klickr`) using read-only `evdev` input monitoring, PipeWire/ALSA audio via `cpal`, shared pure-Rust DSP/pack logic from `KlickrWindows`, `Ctrl+Shift+M` global mute, read-only mic auto-mute, CLI controls, and optional systemd user service (`klickr --install-service`). See [KlickrLinux/README.md](KlickrLinux/README.md) and `.github/workflows/linux.yml`.
 
 ### Mode & Feature Comparison
 
@@ -36,22 +37,22 @@
 | Upstroke release sounds | Yes (when pack provides them) | Yes | Yes |
 | Stereo panning & varispeed pitch | Yes | Yes | Yes |
 
-### Platform Feature Parity (macOS vs Windows)
+### Platform Feature Parity (macOS vs Windows vs Linux)
 
-| Feature | macOS (`Klickr/`) | Windows (`KlickrWindows/`) |
-| --- | :---: | :---: |
-| Shared 14 Schema v2 sound packs (190 WAVs) | Yes | Yes (reused directly) |
-| Custom packs (`manifest.json` Schema v2) | Yes (`~/Library/Application Support/Klickr/SoundPacks`) | Yes (`%APPDATA%\Klickr\SoundPacks`) |
-| Hardware accelerometer impact sensing | Yes (Apple Silicon SPU) | No (not commonly exposed on Windows) |
-| Adaptive Cadence & Fixed Medium modes | Yes | Yes |
-| 16-voice stereo mixer, panning, pitch jitter, tilt EQ | Yes (`AVAudioEngine`) | Yes (pure Rust + `cpal` WASAPI) |
-| Subtle room reverb (`0%–25%`) | Yes | No |
-| Global mute hotkey | `⌘⇧M` | `Ctrl+Shift+M` |
-| Auto-mute when microphone active | Yes (read-only CoreAudio) | Yes (read-only ConsentStore registry) |
-| Per-app exclusions | Yes (bundle IDs) | Yes (executable names) |
-| Sleep/wake resilience & password-field pause | Yes (`didWake` + `IsSecureEventInputEnabled`) | N/A (`LLKHF_INJECTED` ignored) |
-| Launch at Login | Yes (`SMAppService`) | Yes (`HKCU\...\Run`) |
-| UI surface | SwiftUI menu bar popover | Win32 system tray menu |
+| Feature | macOS (`Klickr/`) | Windows (`KlickrWindows/`) | Linux / Fedora (`KlickrLinux/`) |
+| --- | :---: | :---: | :---: |
+| Shared 14 Schema v2 sound packs (190 WAVs) | Yes | Yes (reused directly) | Yes (reused directly) |
+| Custom packs (`manifest.json` Schema v2) | Yes (`~/Library/Application Support/Klickr/SoundPacks`) | Yes (`%APPDATA%\Klickr\SoundPacks`) | Yes (`~/.config/klickr/SoundPacks`) |
+| Hardware accelerometer impact sensing | Yes (Apple Silicon SPU) | No (not commonly exposed on Windows) | No |
+| Adaptive Cadence & Fixed Medium modes | Yes | Yes | Yes |
+| 16-voice stereo mixer, panning, pitch jitter, tilt EQ | Yes (`AVAudioEngine`) | Yes (pure Rust + `cpal` WASAPI) | Yes (pure Rust + `cpal` PipeWire/ALSA) |
+| Subtle room reverb (`0%–25%`) | Yes | No | No |
+| Global mute hotkey | `⌘⇧M` | `Ctrl+Shift+M` | `Ctrl+Shift+M` |
+| Auto-mute when microphone active | Yes (read-only CoreAudio) | Yes (read-only ConsentStore registry) | Yes (read-only `/proc/asound` / `wpctl`) |
+| Per-app exclusions | Yes (bundle IDs) | Yes (executable names) | No |
+| Sleep/wake resilience & password-field pause | Yes (`didWake` + `IsSecureEventInputEnabled`) | N/A (`LLKHF_INJECTED` ignored) | N/A |
+| Launch at Login | Yes (`SMAppService`) | Yes (`HKCU\...\Run`) | Yes (`klickr --install-service`) |
+| UI surface | SwiftUI menu bar popover | Win32 system tray menu | CLI + systemd user service |
 
 ---
 
@@ -68,21 +69,60 @@ Klickr is **100% local and offline** with **zero keystroke logging**:
 
 ## Quick Start
 
-### Install & Run
+Prebuilt releases (with `SHA256SUMS.txt` verification) are available on [GitHub Releases](https://github.com/SanjeevAryanUni/klickr/releases/latest). Every one-line installer below verifies the SHA-256 checksum before installing and requires no admin/`sudo` prompt.
 
-Build, sign, install to `/Applications/Klickr.app`, and launch:
+### One-Line Install
 
-```bash
-./scripts/build_app.sh --install
-```
+- **macOS (Apple Silicon)** — installs `/Applications/Klickr.app`, clears quarantine, and launches:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash
+  ```
+- **Windows 10 / 11 (x64, PowerShell)** — installs to `%LOCALAPPDATA%\Klickr`, adds a Start Menu shortcut, and launches:
+  ```powershell
+  irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1 | iex
+  ```
+- **Fedora / Linux (x86_64, Wayland-native)** — installs `~/.local/bin/klickr` and `~/.local/share/klickr/SoundPacks`:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash
+  ```
+  - **Optional Fedora RPM**: download `klickr-<version>-1.x86_64.rpm` from [GitHub Releases](https://github.com/SanjeevAryanUni/klickr/releases/latest) and run `sudo dnf install ./klickr-<version>-1.x86_64.rpm`.
+  - **Pin a version** (`--version v2.0.0` / `-Version v2.0.0`) or **uninstall**:
+    ```bash
+    # macOS / Linux
+    curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --uninstall
+    ```
+    ```powershell
+    # Windows (PowerShell)
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Uninstall
+    ```
 
-### Permissions
+### First-Time Setup
+
+#### macOS Permissions
 
 macOS requires **Accessibility** and **Input Monitoring** permissions so Klickr's `CGEventTap` can observe global key down/up and modifier events:
 
 1. Open **System Settings → Privacy & Security → Accessibility** and enable **Klickr**.
 2. Open **System Settings → Privacy & Security → Input Monitoring** and enable **Klickr**.
 3. Return to Klickr (or click **Refresh** in the status card); the status pill turns green once the event tap attaches.
+
+#### Fedora / Linux Permissions & Auto-Start
+
+1. Grant read-only access to `/dev/input/event*` (no `sudo` needed when running Klickr), then log out and back in:
+   ```bash
+   sudo usermod -aG input "$USER"
+   ```
+2. Verify audio, sound packs, and input permissions, then optionally enable the systemd user service:
+   ```bash
+   klickr --doctor
+   klickr --install-service
+   ```
+
+### Build & Run from Source (macOS)
+
+```bash
+./scripts/build_app.sh --install
+```
 
 > Tip: `scripts/build_app.sh` automatically signs `Klickr.app` with your first valid `Apple Development` certificate (by SHA-1 hash) when available so macOS TCC permissions persist across rebuilds. If no certificate is present, it falls back to ad-hoc signing (`-`).
 
@@ -194,7 +234,19 @@ haptyk/
 │   ├── Cargo.toml                        # Dependencies & size-optimized release profile
 │   ├── README.md                         # Windows setup, config schema & parity notes
 │   └── src/                              # Cross-platform DSP/pack core + Win32 tray/hook/WASAPI
-├── .github/workflows/windows.yml         # windows-latest CI build, test & zip artifact
+├── KlickrLinux/                          # Wayland-native Linux/Fedora companion (Rust)
+│   ├── Cargo.toml                        # Reuses KlickrWindows core + evdev + cpal
+│   ├── README.md                         # Fedora/Linux setup, CLI & systemd guide
+│   └── src/                              # evdev input, PipeWire/ALSA audio, mic monitor, CLI
+├── packaging/
+│   └── build_rpm.sh                      # Builds klickr-<version>-1.x86_64.rpm
+├── install.sh                            # One-line macOS & Linux installer (--version, --uninstall)
+├── install.ps1                           # One-line Windows installer (-Version, -Uninstall)
+├── .github/workflows/
+│   ├── ci.yml                            # macOS build, sound pack QA & XCTest
+│   ├── windows.yml                       # windows-latest CI build, test & zip artifact
+│   ├── linux.yml                         # ubuntu-24.04 CI build & test
+│   └── release.yml                       # Tag-triggered cross-platform release + SHA256SUMS.txt
 └── scripts/
     ├── build_app.sh                      # Release build, signing, and --install script
     ├── build_soundpacks.py               # Audio normalization & Schema v2 QA pipeline
