@@ -1,6 +1,6 @@
 pkgbase = klickr-bin
 	pkgdesc = Velocity-sensitive mechanical keyboard acoustics (prebuilt binary)
-	pkgver = 2.2.0
+	pkgver = 2.3.0
 	pkgrel = 1
 	url = https://github.com/SanjeevAryanUni/klickr
 	arch = x86_64
@@ -12,9 +12,9 @@ pkgbase = klickr-bin
 	optdepends = systemd: user service auto-start
 	provides = klickr
 	conflicts = klickr
-	source_x86_64 = klickr-bin-2.2.0-x86_64.tar.gz::https://github.com/SanjeevAryanUni/klickr/releases/download/v2.2.0/klickr-linux-x86_64.tar.gz
-	sha256sums_x86_64 = 1947e27b11f95f53aee4df0fc9bcc48970251e494197e7fe04317f26d8648035
-	source_aarch64 = klickr-bin-2.2.0-aarch64.tar.gz::https://github.com/SanjeevAryanUni/klickr/releases/download/v2.2.0/klickr-linux-aarch64.tar.gz
-	sha256sums_aarch64 = e31f871568aea4ebb67ac0e0e1f25eb6f129fe5879fe035a59583f34d3e0780a
+	source_x86_64 = klickr-bin-2.3.0-x86_64.tar.gz::https://github.com/SanjeevAryanUni/klickr/releases/download/v2.3.0/klickr-linux-x86_64.tar.gz
+	sha256sums_x86_64 = 2bb528b7a95d8a24c2d8abf9a8a3940c36ac335f7296baa76443b273c1194a00
+	source_aarch64 = klickr-bin-2.3.0-aarch64.tar.gz::https://github.com/SanjeevAryanUni/klickr/releases/download/v2.3.0/klickr-linux-aarch64.tar.gz
+	sha256sums_aarch64 = f9ef9a3b79de44c0d40b7d681e06ad229e60f870ab3a0892f43971bc05f70860
 
 pkgname = klickr-bin

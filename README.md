@@ -93,7 +93,7 @@ Prebuilt releases ship with `SHA256SUMS.txt` verification and SLSA/Sigstore buil
 ### Package Managers (manifests ready, submissions pending)
 
 Homebrew, winget, and AUR manifests live in [`packaging/`](packaging/) with
-real `v2.2.0` checksums, but they have **not yet been accepted upstream** —
+real `v2.3.0` checksums, but they have **not yet been accepted upstream** —
 `brew install --cask klickr` / `winget install SanjeevAryanUni.Klickr` /
 `yay -S klickr-bin` will not resolve until those submissions land. You can
 test the local manifests today:
@@ -106,7 +106,7 @@ cd packaging/aur && makepkg -si                             # Arch Linux
 
 ---
 
-## Visual Tour & What's New in `v2.2.0`
+## Visual Tour & What's New in `v2.3.0`
 
 <table>
   <tr>

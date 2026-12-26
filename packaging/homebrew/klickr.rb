@@ -2,8 +2,8 @@
 # Status: manifest ready, NOT yet submitted to homebrew-cask or a tap.
 # Until then: brew install --cask ./packaging/homebrew/klickr.rb
 cask "klickr" do
-  version "2.2.0"
-  sha256 "0fd3506fbadef46ed2df019f1b1c58c4ca035b07306b8e59aad1fbb65a1ebacd"
+  version "2.3.0"
+  sha256 "5a0442714302ab5a703844c2975d40eaaabc29007dd5a5d8ad1bcbabe4a2b2c1"
 
   url "https://github.com/SanjeevAryanUni/klickr/releases/download/v#{version}/Klickr-macOS-universal.zip"
   name "Klickr"
