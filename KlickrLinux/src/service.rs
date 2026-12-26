@@ -19,7 +19,10 @@ const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(2);
 const SYSTEM_USER_UNIT_PATH: &str = "/usr/lib/systemd/user/klickr.service";
 
 /// Resolves `$XDG_CONFIG_HOME/systemd/user/klickr.service` (or `~/.config/systemd/user/klickr.service`).
-pub fn service_file_path_from(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+pub fn service_file_path_from(
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
     let base = xdg_config_home
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -54,6 +57,19 @@ Type=simple\n\
 ExecStart=\"{escaped}\"\n\
 Restart=on-failure\n\
 RestartSec=2\n\
+# Conservative sandboxing. Deliberately NOT set: PrivateDevices/DeviceAllow\n\
+# (must read /dev/input/event* via the login session's `input` group),\n\
+# ProtectHome/ProtectSystem=strict (config + packs live under $HOME),\n\
+# MemoryDenyWriteExecute (audio backend libraries).\n\
+NoNewPrivileges=true\n\
+PrivateTmp=true\n\
+ProtectSystem=full\n\
+ProtectKernelTunables=true\n\
+ProtectKernelModules=true\n\
+ProtectControlGroups=true\n\
+RestrictSUIDSGID=true\n\
+LockPersonality=true\n\
+UMask=0077\n\
 \n\
 [Install]\n\
 # WantedBy=default.target keeps headless SSH/TTY working (unlike graphical-session.target)\n\
@@ -197,7 +213,11 @@ fn format_unit_status(
         (Some("not-found"), _) => "not installed".to_string(),
         (None, Some("inactive")) if !unit_installed => "not installed".to_string(),
         _ => {
-            let e_label = enabled.unwrap_or(if unit_installed { "disabled" } else { "not installed" });
+            let e_label = enabled.unwrap_or(if unit_installed {
+                "disabled"
+            } else {
+                "not installed"
+            });
             let a_label = active.unwrap_or("inactive");
             if e_label == "not installed" && a_label == "inactive" {
                 "not installed".to_string()
@@ -286,6 +306,10 @@ mod tests {
         assert!(unit.contains("Description=Klickr"));
         assert!(unit.contains("After=pipewire.service pipewire-pulse.service sound.target"));
         assert!(unit.contains("Restart=on-failure"));
+        // Sandbox directives present, device access deliberately unrestricted.
+        assert!(unit.contains("NoNewPrivileges=true"));
+        assert!(unit.contains("ProtectSystem=full"));
+        assert!(!unit.contains("PrivateDevices=true"));
         assert!(unit.contains("WantedBy=default.target"));
         assert!(unit.contains("ExecStart=\"/opt/my apps/100%%/klickr\""));
     }
@@ -319,11 +343,15 @@ mod tests {
         );
         assert_eq!(
             service_file_path_from(Some("relative/cfg"), Some("/home/tester")),
-            Some(PathBuf::from("/home/tester/.config/systemd/user/klickr.service"))
+            Some(PathBuf::from(
+                "/home/tester/.config/systemd/user/klickr.service"
+            ))
         );
         assert_eq!(
             service_file_path_from(None, Some("/home/tester")),
-            Some(PathBuf::from("/home/tester/.config/systemd/user/klickr.service"))
+            Some(PathBuf::from(
+                "/home/tester/.config/systemd/user/klickr.service"
+            ))
         );
         assert_eq!(service_file_path_from(None, None), None);
     }

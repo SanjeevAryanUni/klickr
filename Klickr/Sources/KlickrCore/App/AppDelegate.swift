@@ -88,6 +88,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
     public func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
 
+        // Single-instance handoff: after a permissions relaunch the previous
+        // instance may still be alive holding the global hotkey / event tap.
+        // Ask it to terminate before registering our own.
+        terminateOtherInstances()
+
         // 1. Load sound pack library once at startup.
         PackLibrary.shared.reload()
 
@@ -170,6 +175,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
             return true
         }
         return role.rawValue == "AXSwitch" || role.rawValue == "AXTab"
+    }
+
+    private func terminateOtherInstances() {
+        guard let bundleId = Bundle.main.bundleIdentifier else { return }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+        where app.processIdentifier != ownPID && !app.isTerminated {
+            _ = app.terminate()
+        }
     }
 
     /// Launches a fresh instance of Klickr and terminates this one once the relaunch succeeds
@@ -390,7 +404,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         .store(in: &cancellables)
     }
 
-    private func registerGlobalMuteHotkey(enabled: Bool, keyCode: UInt32, modifiers: UInt32) {
+    private func registerGlobalMuteHotkey(
+        enabled: Bool,
+        keyCode: UInt32,
+        modifiers: UInt32,
+        retryAttempt: Int = 0
+    ) {
         GlobalHotkey.shared.register(
             keyCode: keyCode,
             modifiers: modifiers,
@@ -398,6 +417,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         ) {
             Task { @MainActor in
                 AppDelegate.toggleMuteFromHotkey()
+            }
+        }
+
+        // If a previous instance was still holding the shortcut during a
+        // relaunch handoff, registration fails with a conflict; retry a
+        // couple of times once it has had a chance to quit.
+        guard enabled, retryAttempt < 2 else { return }
+        let delay = retryAttempt == 0 ? 0.6 : 1.5
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !GlobalHotkey.shared.isRegistered else { return }
+                let settings = AppSettings.shared
+                guard settings.hotkeyEnabled,
+                      settings.hotkeyKeyCode == keyCode,
+                      settings.hotkeyModifiers == modifiers else { return }
+                self.registerGlobalMuteHotkey(
+                    enabled: enabled,
+                    keyCode: keyCode,
+                    modifiers: modifiers,
+                    retryAttempt: retryAttempt + 1
+                )
             }
         }
     }

@@ -63,9 +63,7 @@ pub fn check_output_device() -> Result<(String, u32, u16, String), String> {
         .default_output_device()
         .ok_or_else(|| "no default output device".to_string())?;
     let name = device.name().unwrap_or_else(|_| "Unknown".to_string());
-    let supported = device
-        .default_output_config()
-        .map_err(|e| e.to_string())?;
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let fmt = format!("{:?}", supported.sample_format());
     let config: StreamConfig = supported.into();
     Ok((name, config.sample_rate.0, config.channels, fmt))
@@ -140,9 +138,7 @@ fn build_default_stream(
     let device = host
         .default_output_device()
         .ok_or_else(|| "no default output device".to_string())?;
-    let supported = device
-        .default_output_config()
-        .map_err(|e| e.to_string())?;
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
 
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();

@@ -4,6 +4,18 @@ All notable changes to **Klickr** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-26
+
+### Added
+- **Audio demo**: `docs/media/demo.mp3` (18 s; Holy Panda soft vs. slam, Cherry MX Blue, Topre, velocity ramp), generated reproducibly from the bundled packs by `scripts/generate_demo_audio.py`, linked from the top of the README.
+- **Package-manager manifests** under `packaging/` (Homebrew Cask, winget, AUR `klickr-bin`) with real v2.2.0 checksums; upstream submissions are still pending, so they are installable from a local checkout only for now.
+- **CI hardening**: clippy (`-D warnings`) and `cargo fmt --check` for both Rust crates, blocking ShellCheck, a weekly `cargo audit` workflow, and all GitHub Actions pinned by commit SHA.
+
+### Changed
+- **Installers are now pinned end to end**: `install.sh` / `install.ps1` default to their embedded release version instead of downloading the latest assets; pass `--latest` / `-Latest` (or `--version latest`) to track the newest release. The macOS installer now aborts before replacing an existing app if `codesign --verify` fails (`KLICKR_ALLOW_UNSIGNED=1` overrides for self-built bundles).
+- **README media slimmed down**: banner/screenshots/demo converted to WebP (7.2 MB → ~0.84 MB for images/animation) and the banner's stale version text removed.
+- App-code fixes from the post-v2.2.0 audit are in progress separately and will be listed here once verified.
+
 ## [2.2.0] - 2026-12-26
 
 ### Added

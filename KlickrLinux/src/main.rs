@@ -18,9 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 #[cfg(target_os = "linux")]
 use std::thread;
+use std::time::SystemTime;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
-use std::time::SystemTime;
 
 use klickr::config::{config_file_path, AppConfig};
 #[cfg(target_os = "linux")]
@@ -76,7 +76,9 @@ fn merge_enabled_with_disk_config(
 #[cfg(target_os = "linux")]
 pub struct AppState {
     pub mixer: Arc<Mixer>,
-    config: RwLock<AppConfig>,
+    /// `Arc` snapshot publication: the evdev reader clones a pointer per
+    /// keystroke instead of the whole config (String + Vec).
+    config: RwLock<Arc<AppConfig>>,
     config_path: PathBuf,
     config_mtime: Mutex<Option<SystemTime>>,
     status: AtomicU8,
@@ -100,7 +102,7 @@ impl AppState {
         };
         Self {
             mixer,
-            config: RwLock::new(clean),
+            config: RwLock::new(Arc::new(clean)),
             config_path,
             config_mtime: Mutex::new(initial_mtime),
             status: AtomicU8::new(initial_status as u8),
@@ -114,10 +116,15 @@ impl AppState {
     }
 
     pub fn config_snapshot(&self) -> AppConfig {
+        (*self.config_snapshot_arc()).clone()
+    }
+
+    /// Cheap `Arc` clone of the current config for hot paths (evdev reader).
+    pub fn config_snapshot_arc(&self) -> Arc<AppConfig> {
         self.config
             .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(AppConfig::default()))
     }
 
     fn apply_loaded_pack_if_changed(&self, prev_pack_id: &str, next_pack_id: &str) {
@@ -134,7 +141,10 @@ impl AppState {
                 self.mixer.set_pack(Arc::new(loaded));
                 eprintln!("[klickr] Switched pack: {} ({})", pack.name, pack.id);
             } else {
-                eprintln!("[klickr] Warning: failed to decode sound pack '{}'", pack.id);
+                eprintln!(
+                    "[klickr] Warning: failed to decode sound pack '{}'",
+                    pack.id
+                );
             }
         }
     }
@@ -146,9 +156,13 @@ impl AppState {
         self.mixer.set_reverb_mix(clean.reverb_mix);
         self.apply_loaded_pack_if_changed(&prev_pack_id, &clean.selected_pack_id);
         if let Ok(mut guard) = self.config.write() {
-            *guard = clean.clone();
+            *guard = Arc::new(clean.clone());
         }
-        let _ = clean.save_to_path(&self.config_path);
+        // Surface save failures instead of silently dropping them: a CLI
+        // toggle that never reaches disk looks like a daemon bug otherwise.
+        if let Err(err) = clean.save_to_path(&self.config_path) {
+            eprintln!("[klickr] Warning: failed to save config: {err}");
+        }
         if let Ok(mut mtime_guard) = self.config_mtime.lock() {
             *mtime_guard = read_config_mtime(&self.config_path);
         }
@@ -184,7 +198,7 @@ impl AppState {
         self.apply_loaded_pack_if_changed(&prev.selected_pack_id, &next.selected_pack_id);
 
         if let Ok(mut guard) = self.config.write() {
-            *guard = next.clone();
+            *guard = Arc::new(next.clone());
         }
         if let Ok(mut mtime_guard) = self.config_mtime.lock() {
             *mtime_guard = Some(disk_mtime);
@@ -375,16 +389,20 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 opts.updates.velocity_mode = Some(mode);
             }
             "--mic-mute" => {
-                opts.updates.auto_mute_on_mic = Some(parse_on_off("--mic-mute", &next_value("--mic-mute")?)?);
+                opts.updates.auto_mute_on_mic =
+                    Some(parse_on_off("--mic-mute", &next_value("--mic-mute")?)?);
             }
             "--release" => {
-                opts.updates.release_enabled = Some(parse_on_off("--release", &next_value("--release")?)?);
+                opts.updates.release_enabled =
+                    Some(parse_on_off("--release", &next_value("--release")?)?);
             }
             "--spatial" => {
-                opts.updates.spatial_audio = Some(parse_on_off("--spatial", &next_value("--spatial")?)?);
+                opts.updates.spatial_audio =
+                    Some(parse_on_off("--spatial", &next_value("--spatial")?)?);
             }
             "--pitch" => {
-                opts.updates.pitch_variation = Some(parse_on_off("--pitch", &next_value("--pitch")?)?);
+                opts.updates.pitch_variation =
+                    Some(parse_on_off("--pitch", &next_value("--pitch")?)?);
             }
             other => {
                 return Err(format!("unknown argument '{other}' (try --help)"));
@@ -452,7 +470,11 @@ fn list_packs(cfg: &AppConfig) {
     }
 
     for pack in &packs {
-        let active = if pack.id == cfg.selected_pack_id { "*" } else { " " };
+        let active = if pack.id == cfg.selected_pack_id {
+            "*"
+        } else {
+            " "
+        };
         let origin = if pack.is_custom { " [custom]" } else { "" };
         let release = if pack.has_release_sounds() {
             "press+release"
@@ -504,12 +526,12 @@ fn format_tone_label(tone: f64) -> String {
     }
 }
 
-fn format_config_status_lines(
-    cfg: &AppConfig,
-    pack_label: &str,
-    unit_status: &str,
-) -> Vec<String> {
-    let enabled_str = if cfg.is_enabled { "enabled" } else { "disabled" };
+fn format_config_status_lines(cfg: &AppConfig, pack_label: &str, unit_status: &str) -> Vec<String> {
+    let enabled_str = if cfg.is_enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
     let volume_pct = (cfg.volume * 100.0).round() as u32;
     let reverb_pct = (cfg.reverb_mix * 100.0).round() as u32;
     vec![
@@ -628,7 +650,10 @@ fn run_test(cfg: &AppConfig) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let Some(preview) = loaded.preview_buffer() else {
-        eprintln!("error: sound pack '{}' has no previewable press sample", pack.id);
+        eprintln!(
+            "error: sound pack '{}' has no previewable press sample",
+            pack.id
+        );
         return ExitCode::FAILURE;
     };
 
@@ -728,7 +753,11 @@ fn run_doctor(cfg: &AppConfig) {
         packs.len(),
         custom_count,
         cfg.selected_pack_id,
-        if selected_found { "ok" } else { "missing, will fall back" }
+        if selected_found {
+            "ok"
+        } else {
+            "missing, will fall back"
+        }
     );
 
     match audio::check_output_device() {
@@ -808,7 +837,10 @@ fn run_daemon(initial_cfg: AppConfig) -> ExitCode {
                 initial_cfg.velocity_mode.display_name()
             );
         } else {
-            eprintln!("[klickr] Warning: failed to decode sound pack '{}'", pack.id);
+            eprintln!(
+                "[klickr] Warning: failed to decode sound pack '{}'",
+                pack.id
+            );
         }
     } else {
         eprintln!("[klickr] Warning: no sound packs found; running silent");
@@ -875,6 +907,7 @@ fn run_daemon(_initial_cfg: AppConfig) -> ExitCode {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 

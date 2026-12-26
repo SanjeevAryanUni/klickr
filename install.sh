@@ -2,6 +2,10 @@
 set -euo pipefail
 
 REPO="SanjeevAryanUni/klickr"
+# Release this copy of the installer belongs to. A script downloaded from a
+# release tag installs THAT release by default (not whatever is latest when
+# it runs). Bump together with the version in Cargo.toml files / CHANGELOG.
+EMBEDDED_VERSION="2.3.0"
 MODE="install"
 RAW_VERSION=""
 TMP_DIR=""
@@ -19,16 +23,24 @@ usage() {
 Klickr installer for macOS (Universal: Apple Silicon & Intel) and Linux (x86_64 & aarch64).
 
 Usage:
-  install.sh [--version <tag>] [--uninstall] [-h|--help]
+  install.sh [--version <tag>|--latest] [--uninstall] [-h|--help]
 
 Options:
-  --version <tag>   Install a specific release tag (e.g., v2.2.0 or 2.2.0).
+  --version <tag>   Install a specific release tag (e.g., v2.2.0 or 2.2.0),
+                    or 'latest' for the newest release.
+  --latest          Install the newest release instead of this script's
+                    embedded version (v2.3.0).
   --uninstall       Remove Klickr from this system (keeps Linux user config).
   -h, --help        Show this help message.
 
+By default this script installs its embedded release (v2.3.0), so a script
+fetched from the v2.3.0 tag can never silently install a newer release.
+The copy on the main branch behaves the same way; pass --latest there if you
+want to track the newest release.
+
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.2.0/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --version v2.2.0
+  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.3.0/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --latest
   curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --uninstall
 EOF
 }
@@ -81,6 +93,10 @@ while [[ $# -gt 0 ]]; do
             MODE="uninstall"
             shift
             ;;
+        --latest)
+            RAW_VERSION="latest"
+            shift
+            ;;
         --version)
             if [[ $# -lt 2 || -z "${2:-}" ]]; then
                 echo "Error: --version requires a value (e.g., v2.2.0)." >&2
@@ -119,13 +135,15 @@ validate_version() {
 
 VERSION_TAG=""
 VERSION_NUM=""
-if [[ -n "$RAW_VERSION" ]]; then
+if [[ "$RAW_VERSION" == "latest" ]]; then
+    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+else
+    # Default: the release this script shipped with (see EMBEDDED_VERSION).
+    RAW_VERSION="${RAW_VERSION:-$EMBEDDED_VERSION}"
     validate_version "$RAW_VERSION"
     VERSION_NUM="${RAW_VERSION#v}"
     VERSION_TAG="v${VERSION_NUM}"
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION_TAG}"
-else
-    BASE_URL="https://github.com/${REPO}/releases/latest/download"
 fi
 
 fetch_file() {
@@ -311,6 +329,23 @@ install_macos() {
     rm -rf "$staging_app"
     ditto "$extracted_app" "$staging_app"
 
+    # Verify the code signature BEFORE replacing any existing installation.
+    # A checksum proves the download matches SHA256SUMS.txt; codesign proves
+    # the bundle itself is intact and consistently signed (ad-hoc included).
+    if command -v codesign >/dev/null 2>&1; then
+        if ! codesign --verify --deep --strict "$staging_app" >/dev/null 2>&1; then
+            if [[ "${KLICKR_ALLOW_UNSIGNED:-}" == "1" ]]; then
+                echo "Warning: codesign verification failed; continuing because KLICKR_ALLOW_UNSIGNED=1." >&2
+            else
+                rm -rf "$staging_app"
+                echo "Error: Code signature verification failed for the downloaded Klickr.app." >&2
+                echo "Refusing to install. Your existing installation (if any) was left untouched." >&2
+                echo "If you built this bundle yourself and trust it, re-run with KLICKR_ALLOW_UNSIGNED=1." >&2
+                exit 1
+            fi
+        fi
+    fi
+
     if [[ -d "$dest_app" ]]; then
         rm -rf "$backup_app"
         mv "$dest_app" "$backup_app"
@@ -327,12 +362,6 @@ install_macos() {
     fi
 
     xattr -dr com.apple.quarantine "$dest_app" 2>/dev/null || true
-
-    if command -v codesign >/dev/null 2>&1; then
-        if ! codesign --verify --deep --strict "$dest_app" >/dev/null 2>&1; then
-            echo "Warning: Signature verification reported an issue for ${dest_app}." >&2
-        fi
-    fi
 
     echo "Installed Klickr to ${dest_app}."
     open -a "$dest_app" || echo "Note: Could not auto-launch; open ${dest_app} manually."

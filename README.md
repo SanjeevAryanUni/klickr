@@ -23,52 +23,58 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/banner.png" alt="Klickr banner" width="100%" />
+  <img src="docs/media/banner.webp" alt="Klickr banner" width="100%" />
 </p>
 
 <p align="center">
-  <img src="docs/media/demo.gif" alt="Klickr live demo showing real-time velocity-sensitive keystroke acoustics" width="840" />
+  <img src="docs/media/demo.webp" alt="Klickr live demo showing real-time velocity-sensitive keystroke acoustics" width="840" />
+</p>
+
+<p align="center">
+  <strong>🎧 <a href="docs/media/demo.mp3">Listen to the 18-second audio demo</a></strong>
+  — Holy Panda soft vs. slam, Cherry MX Blue, Topre, then a Soft→Slam velocity ramp,
+  mixed from the real bundled packs (<code>scripts/generate_demo_audio.py</code>).
 </p>
 
 ---
 
 ## Quick Start
 
-Prebuilt releases ship with `SHA256SUMS.txt` verification and SLSA/Sigstore build provenance attestations (`v2.2.0`+) on [GitHub Releases](https://github.com/SanjeevAryanUni/klickr/releases/latest). Every one-line installer below verifies the SHA-256 checksum before installing and requires no admin/`sudo` prompt.
+Prebuilt releases ship with `SHA256SUMS.txt` verification and SLSA/Sigstore build provenance attestations (`v2.2.0`+) on [GitHub Releases](https://github.com/SanjeevAryanUni/klickr/releases/latest). Every one-line installer below verifies the SHA-256 checksum before installing and requires no admin/`sudo` prompt. **Installers are version-pinned end to end:** a script fetched from the `v2.3.0` tag installs the `v2.3.0` assets (its embedded version), never whatever release happens to be latest when you run it. Pass `--latest` / `-Latest` to explicitly track the newest release instead.
 
-### One-Line Install (Pinned `v2.2.0`)
+### One-Line Install (Pinned `v2.3.0`)
 
 - **macOS (Universal — Apple Silicon & Intel)** — installs `/Applications/Klickr.app`, clears quarantine, and launches:
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.2.0/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.3.0/install.sh | bash
   ```
 - **Windows 10 / 11 (x64, PowerShell)** — installs to `%LOCALAPPDATA%\Klickr`, adds a Start Menu shortcut, and launches:
   ```powershell
-  irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.2.0/install.ps1 | iex
+  irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.3.0/install.ps1 | iex
   ```
 - **Linux / Fedora (`x86_64` & `aarch64`, Wayland-native)** — installs `~/.local/bin/klickr` and `~/.local/share/klickr/SoundPacks`:
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.2.0/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.3.0/install.sh | bash
   ```
 
 <details>
 <summary>Optional: install from <code>main</code>, install Fedora RPM (<code>x86_64</code> / <code>aarch64</code>), pin a tag, or uninstall</summary>
 
-- **Track `main` (latest release):**
+- **Install the latest release** (the `main`-branch script otherwise installs its embedded version, same as the pinned commands above):
   ```bash
   # macOS / Linux
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --latest
   ```
   ```powershell
   # Windows (PowerShell)
-  irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1 | iex
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Latest
   ```
-- **Fedora RPM (`x86_64` or `aarch64`):** download `klickr-2.2.0-1.x86_64.rpm` or `klickr-2.2.0-1.aarch64.rpm` from [GitHub Releases](https://github.com/SanjeevAryanUni/klickr/releases/latest) and run:
+- **Fedora RPM (`x86_64` or `aarch64`):** download `klickr-2.3.0-1.x86_64.rpm` or `klickr-2.3.0-1.aarch64.rpm` from [GitHub Releases](https://github.com/SanjeevAryanUni/klickr/releases/latest) and run:
   ```bash
-  sudo dnf install ./klickr-2.2.0-1.$(uname -m).rpm
+  sudo dnf install ./klickr-2.3.0-1.$(uname -m).rpm
   ```
   The RPM installs `/usr/bin/klickr`, `/usr/lib/systemd/user/klickr.service`, `/usr/share/applications/klickr.desktop`, `/usr/share/icons/hicolor/512x512/apps/klickr.png`, and the 14 shared sound packs under `/usr/share/klickr/SoundPacks`.
-- **Pin a version** (`--version v2.2.0` / `-Version v2.2.0`) or **uninstall**:
+- **Pin a version** (`--version v2.3.0` / `-Version v2.3.0`) or **uninstall**:
   ```bash
   # macOS / Linux
   curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --uninstall
@@ -79,10 +85,24 @@ Prebuilt releases ship with `SHA256SUMS.txt` verification and SLSA/Sigstore buil
   ```
 - **Verify Sigstore build provenance** (optional, via `gh` CLI):
   ```bash
-  gh attestation verify <downloaded-archive-or-rpm> --owner SanjeevAryanUni
+  gh attestation verify <downloaded-archive-or-rpm> --repo SanjeevAryanUni/klickr
   ```
 
 </details>
+
+### Package Managers (manifests ready, submissions pending)
+
+Homebrew, winget, and AUR manifests live in [`packaging/`](packaging/) with
+real `v2.2.0` checksums, but they have **not yet been accepted upstream** —
+`brew install --cask klickr` / `winget install SanjeevAryanUni.Klickr` /
+`yay -S klickr-bin` will not resolve until those submissions land. You can
+test the local manifests today:
+
+```bash
+brew install --cask ./packaging/homebrew/klickr.rb          # macOS
+winget install --manifest packaging/winget                  # Windows
+cd packaging/aur && makepkg -si                             # Arch Linux
+```
 
 ---
 
@@ -91,11 +111,11 @@ Prebuilt releases ship with `SHA256SUMS.txt` verification and SLSA/Sigstore buil
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/media/macos-ui.png" alt="Klickr macOS menu bar popover UI" width="100%" />
+      <img src="docs/media/macos-ui.webp" alt="Klickr macOS menu bar popover UI" width="100%" />
       <p align="center"><em>macOS menu bar popover with live telemetry, Tone EQ, custom pack picker, and 5-second delete undo.</em></p>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/media/sensor-slam.png" alt="Klickr hardware SPU accelerometer slam velocity classification" width="100%" />
+      <img src="docs/media/sensor-slam.webp" alt="Klickr hardware SPU accelerometer slam velocity classification" width="100%" />
       <p align="center"><em>Real-time Apple Silicon SPU accelerometer impact sensing (Soft / Medium / Hard / Slam).</em></p>
     </td>
   </tr>
@@ -282,12 +302,15 @@ klickr/
 ├── README.md
 ├── assets/
 │   └── klickr-icon-512.png               # 512×512 PNG brand icon (used in docs & Linux RPM)
-├── docs/media/                           # README demo GIF, banner, and UI screenshots
+├── docs/media/                           # README demo (WebP + MP3), banner, and UI screenshots
 ├── Klickr/                               # Native macOS app (Swift / SwiftUI / AVAudioEngine)
 ├── KlickrWindows/                        # Native Windows companion (Rust / eframe / WASAPI)
 ├── KlickrLinux/                          # Native Linux daemon (Rust / evdev / PipeWire-ALSA)
 ├── packaging/
-│   └── build_rpm.sh                      # Builds x86_64 & aarch64 Fedora RPMs (.desktop + systemd + icon)
+│   ├── build_rpm.sh                      # Builds x86_64 & aarch64 Fedora RPMs (.desktop + systemd + icon)
+│   ├── homebrew/klickr.rb                # Homebrew Cask (submission pending)
+│   ├── winget/                           # winget manifests (submission pending)
+│   └── aur/                              # AUR PKGBUILD (submission pending)
 ├── install.sh                            # One-line macOS & Linux installer (--version, --uninstall)
 ├── install.ps1                           # One-line Windows installer (-Version, -Uninstall)
 ├── .github/
@@ -297,6 +320,7 @@ klickr/
 └── scripts/
     ├── build_app.sh                      # macOS release build, universal binary, signing, --install
     ├── build_soundpacks.py               # Audio normalization & Schema v2 QA pipeline
+    ├── generate_demo_audio.py            # Regenerates docs/media/demo.mp3 from bundled packs
     └── generate_app_icon.swift           # CoreGraphics macOS icon generator
 ```
 

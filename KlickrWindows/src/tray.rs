@@ -19,15 +19,16 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, IsWindow, PostMessageW, PostQuitMessage, RegisterClassW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, IsWindow, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
     TranslateMessage, GWLP_USERDATA, HICON, HMENU, HWND_BROADCAST, ICONINFO, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMESUSPEND, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMESUSPEND, SM_CXSMICON, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 use klickr::pack::SoundPack;
@@ -141,7 +142,10 @@ struct TrayContext {
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 fn copy_tip(dest: &mut [u16; 128], text: &str) {
@@ -228,7 +232,11 @@ fn run_tray_loop(
         let show_popover_msg = RegisterWindowMessageW(show_msg_name.as_ptr());
         let dpi = {
             let d = GetDpiForWindow(hwnd);
-            if d == 0 { 96 } else { d }
+            if d == 0 {
+                96
+            } else {
+                d
+            }
         };
         let icon_size = small_icon_size_for_dpi(dpi);
         let high_contrast = win_window::detect_high_contrast();
@@ -789,13 +797,25 @@ fn composite_tray_icon_pixels(status: AppStatus, size: i32, high_contrast: bool)
                         if dot_cov > 0.0 {
                             let dot_color = match status {
                                 AppStatus::MicActive => {
-                                    if high_contrast { [255, 232, 102, 255] } else { [228, 168, 98, 255] }
+                                    if high_contrast {
+                                        [255, 232, 102, 255]
+                                    } else {
+                                        [228, 168, 98, 255]
+                                    }
                                 }
                                 AppStatus::ExcludedApp => {
-                                    if high_contrast { [196, 204, 255, 255] } else { [123, 136, 232, 255] }
+                                    if high_contrast {
+                                        [196, 204, 255, 255]
+                                    } else {
+                                        [123, 136, 232, 255]
+                                    }
                                 }
                                 AppStatus::Error => {
-                                    if high_contrast { [255, 107, 107, 255] } else { [239, 83, 80, 255] }
+                                    if high_contrast {
+                                        [255, 107, 107, 255]
+                                    } else {
+                                        [239, 83, 80, 255]
+                                    }
                                 }
                                 _ => [255, 255, 255, 255],
                             };
@@ -894,9 +914,7 @@ fn resample_brand_rgba_64(dst_size: i32) -> Vec<[u8; 4]> {
             for ch in 0..4 {
                 let top = p00[ch] * (1.0 - wx) + p10[ch] * wx;
                 let bot = p01[ch] * (1.0 - wx) + p11[ch] * wx;
-                px[ch] = (top * (1.0 - wy) + bot * wy)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+                px[ch] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
             }
             out.push(px);
         }

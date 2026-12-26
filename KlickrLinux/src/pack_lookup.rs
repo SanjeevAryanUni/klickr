@@ -20,7 +20,12 @@ pub fn built_in_pack_candidates(
 
     if let Some(dir) = exe_dir {
         candidates.push(dir.join("SoundPacks"));
-        candidates.push(dir.join("..").join("share").join("klickr").join("SoundPacks"));
+        candidates.push(
+            dir.join("..")
+                .join("share")
+                .join("klickr")
+                .join("SoundPacks"),
+        );
     }
 
     candidates.push(PathBuf::from("/usr/share/klickr/SoundPacks"));
@@ -141,11 +146,8 @@ mod tests {
     #[test]
     fn candidates_follow_documented_priority_order() {
         let exe_dir = Path::new("/opt/klickr/bin");
-        let list = built_in_pack_candidates(
-            Some(exe_dir),
-            Some("/custom/data"),
-            Some("/home/tester"),
-        );
+        let list =
+            built_in_pack_candidates(Some(exe_dir), Some("/custom/data"), Some("/home/tester"));
 
         assert_eq!(list[0], PathBuf::from("/opt/klickr/bin/SoundPacks"));
         assert_eq!(

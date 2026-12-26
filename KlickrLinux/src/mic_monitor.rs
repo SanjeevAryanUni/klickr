@@ -10,6 +10,11 @@ use std::time::{Duration, Instant};
 use crate::mic_parse::{is_alsa_capture_running, is_capture_pcm_dir_name, is_wpctl_capture_active};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// `wpctl status` spawns a process (plus a reader thread); the cheap ALSA
+/// `/proc` check runs every poll, but wpctl is throttled to this cadence
+/// with its last result cached in between. Mic state changes are still
+/// noticed within ~3 s worst case, ~1.5 s when ALSA sees them.
+const WPCTL_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const WPCTL_TIMEOUT: Duration = Duration::from_secs(2);
 const WPCTL_POLL_STEP: Duration = Duration::from_millis(25);
 const PROC_ASOUND: &str = "/proc/asound";
@@ -23,10 +28,7 @@ pub struct MicMonitor {
 }
 
 impl MicMonitor {
-    pub fn start(
-        mic_active: Arc<AtomicBool>,
-        on_change: Arc<dyn Fn(bool) + Send + Sync>,
-    ) -> Self {
+    pub fn start(mic_active: Arc<AtomicBool>, on_change: Arc<dyn Fn(bool) + Send + Sync>) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let wake_signal = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -36,7 +38,9 @@ impl MicMonitor {
         let handle = thread::Builder::new()
             .name("klickr-mic-monitor".to_string())
             .spawn(move || {
-                let mut last_state = is_any_mic_active();
+                let mut last_wpctl_check = Instant::now();
+                let mut last_wpctl_active = is_mic_active_wpctl();
+                let mut last_state = is_mic_active_alsa() || last_wpctl_active;
                 mic_active.store(last_state, Ordering::Release);
                 if last_state {
                     on_change(true);
@@ -53,7 +57,11 @@ impl MicMonitor {
                         break;
                     }
 
-                    let current = is_any_mic_active();
+                    if last_wpctl_check.elapsed() >= WPCTL_POLL_INTERVAL {
+                        last_wpctl_check = Instant::now();
+                        last_wpctl_active = is_mic_active_wpctl();
+                    }
+                    let current = is_mic_active_alsa() || last_wpctl_active;
                     if current != last_state {
                         last_state = current;
                         mic_active.store(current, Ordering::Release);
@@ -87,11 +95,6 @@ impl Drop for MicMonitor {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-/// Checks `/proc/asound/card*/pcm*c/sub*/status` first, then `wpctl status`.
-pub fn is_any_mic_active() -> bool {
-    is_mic_active_alsa() || is_mic_active_wpctl()
 }
 
 pub fn is_mic_active_alsa() -> bool {

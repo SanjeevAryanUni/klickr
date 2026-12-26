@@ -173,7 +173,10 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
     public static let maxPlausibleG = 20.0
     public static let activeFreshnessSeconds: TimeInterval = 1.0
     public static let noSampleTimeoutSeconds: TimeInterval = 2.5
-    public static let maxStallRestartAttempts = 1
+    public static let maxStallRestartAttempts = 4
+    /// Delay after a key-down before classifying accelerometer velocity, so the
+    /// post-impact samples inside the lookahead window actually exist.
+    public static let classificationDelaySeconds: TimeInterval = 0.010
     private static let uiPublishIntervalSeconds: TimeInterval = 0.08 // ~12.5 Hz
 
     public enum WatchdogAction: Equatable, Sendable {
@@ -207,6 +210,7 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
     private var stallRestartAttempts: Int = 0
     private var wakeObserver: NSObjectProtocol?
     private var isRunning = false
+    private var isPausedByMonitor = false
     private var sensorGeneration: UInt64 = 0
     private var startTimestamp: TimeInterval = 0.0
     private var pendingPeakDeltaForUI: Double = 0.0
@@ -251,11 +255,35 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
     /// Starts or pauses SPU accelerometer sampling based on global enable state and selected velocity mode.
     public func updatePowerState(isEnabled: Bool, velocityMode: VelocityMode) {
         if isEnabled && velocityMode == .accelerometer {
+            lifecycleLock.lock()
+            let paused = isPausedByMonitor
+            lifecycleLock.unlock()
+            // A monitor pause (secure input / mic / excluded app) wins over the
+            // settings-driven power state until the monitor clears it.
+            guard !paused else { return }
             start()
         } else if !isEnabled {
             stopWithStatus(.unavailable(reason: "Paused while muted"))
         } else {
             stopWithStatus(.unavailable(reason: "Standby — using \(velocityMode.displayName)"))
+        }
+    }
+
+    /// Pauses the ~800 Hz sensor while the keystroke monitor is in a paused state
+    /// (secure input, mic auto-mute, excluded app, muted) and resumes it afterwards
+    /// if settings still call for accelerometer mode. Idempotent.
+    public func setMonitorPaused(_ paused: Bool) {
+        lifecycleLock.lock()
+        let changed = isPausedByMonitor != paused
+        isPausedByMonitor = paused
+        lifecycleLock.unlock()
+        guard changed else { return }
+
+        if paused {
+            stopWithStatus(.unavailable(reason: "Paused"))
+        } else {
+            let snapshot = AppSettings.shared.snapshot()
+            updatePowerState(isEnabled: snapshot.isEnabled, velocityMode: snapshot.velocityMode)
         }
     }
 
@@ -276,6 +304,10 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
 
     private func startInternal(resetRestartAttempts: Bool) {
         lifecycleLock.lock()
+        guard !isPausedByMonitor else {
+            lifecycleLock.unlock()
+            return
+        }
         guard !isRunning else {
             lifecycleLock.unlock()
             return
@@ -377,13 +409,42 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
         publishDeltaG(0.0)
     }
 
+    /// Pure window selection for peak-impact lookup around a key-down timestamp.
+    public static func peakImpactWindow(
+        near timestamp: TimeInterval,
+        lookbackSeconds: TimeInterval = 0.012,
+        lookaheadSeconds: TimeInterval = 0.005
+    ) -> (lowerBound: TimeInterval, upperBound: TimeInterval) {
+        (
+            lowerBound: timestamp - max(0, lookbackSeconds),
+            upperBound: timestamp + max(0, lookaheadSeconds)
+        )
+    }
+
+    /// How long to wait after `eventTimestamp` before classifying, so samples up to
+    /// the lookahead bound exist. Zero when the event is already old enough.
+    public static func classificationDelay(
+        eventTimestamp: TimeInterval,
+        now: TimeInterval,
+        targetDelaySeconds: TimeInterval = 0.010
+    ) -> TimeInterval {
+        guard eventTimestamp.isFinite, now.isFinite else { return max(0, targetDelaySeconds) }
+        let remaining = (eventTimestamp + max(0, targetDelaySeconds)) - now
+        return min(max(remaining, 0), max(0, targetDelaySeconds))
+    }
+
     public func getPeakImpact(
         near timestamp: TimeInterval,
         lookbackSeconds: TimeInterval = 0.012,
         lookaheadSeconds: TimeInterval = 0.005
     ) -> Double {
-        let lowerBound = timestamp - max(0, lookbackSeconds)
-        let upperBound = timestamp + max(0, lookaheadSeconds)
+        let window = Self.peakImpactWindow(
+            near: timestamp,
+            lookbackSeconds: lookbackSeconds,
+            lookaheadSeconds: lookaheadSeconds
+        )
+        let lowerBound = window.lowerBound
+        let upperBound = window.upperBound
 
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -429,6 +490,16 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
         let b2 = UInt32(ptr[offset + 2]) << 16
         let b3 = UInt32(ptr[offset + 3]) << 24
         return Int32(bitPattern: b0 | b1 | b2 | b3)
+    }
+
+    private final class HIDCallbackContext {
+        unowned let reader: AccelerometerReader
+        let generation: UInt64
+
+        init(reader: AccelerometerReader, generation: UInt64) {
+            self.reader = reader
+            self.generation = generation
+        }
     }
 
     private func runSensorLoop(generation: UInt64) {
@@ -520,23 +591,30 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
             }
 
             var reportBuffer = [UInt8](repeating: 0, count: 64)
-            let context = Unmanaged.passUnretained(self).toOpaque()
-            reportBuffer.withUnsafeMutableBufferPointer { bufferPointer in
-                guard let baseAddress = bufferPointer.baseAddress else { return }
-                IOHIDDeviceRegisterInputReportCallback(
-                    device,
-                    baseAddress,
-                    bufferPointer.count,
-                    { context, _, _, _, _, report, reportLength in
-                        guard let context = context, reportLength >= 18 else { return }
-                        let reader = Unmanaged<AccelerometerReader>.fromOpaque(context).takeUnretainedValue()
-                        reader.handleHIDReport(report: report, length: Int(reportLength))
-                    },
-                    context
-                )
-                IOHIDDeviceScheduleWithRunLoop(device, runLoop, CFRunLoopMode.commonModes.rawValue)
-                CFRunLoopRun()
-                IOHIDDeviceUnscheduleFromRunLoop(device, runLoop, CFRunLoopMode.commonModes.rawValue)
+            let callbackContext = HIDCallbackContext(reader: self, generation: generation)
+            withExtendedLifetime(callbackContext) {
+                let context = Unmanaged.passUnretained(callbackContext).toOpaque()
+                reportBuffer.withUnsafeMutableBufferPointer { bufferPointer in
+                    guard let baseAddress = bufferPointer.baseAddress else { return }
+                    IOHIDDeviceRegisterInputReportCallback(
+                        device,
+                        baseAddress,
+                        bufferPointer.count,
+                        { context, _, _, _, _, report, reportLength in
+                            guard let context = context, reportLength >= 18 else { return }
+                            let ctx = Unmanaged<HIDCallbackContext>.fromOpaque(context).takeUnretainedValue()
+                            ctx.reader.handleHIDReport(
+                                report: report,
+                                length: Int(reportLength),
+                                generation: ctx.generation
+                            )
+                        },
+                        context
+                    )
+                    IOHIDDeviceScheduleWithRunLoop(device, runLoop, CFRunLoopMode.commonModes.rawValue)
+                    CFRunLoopRun()
+                    IOHIDDeviceUnscheduleFromRunLoop(device, runLoop, CFRunLoopMode.commonModes.rawValue)
+                }
             }
 
             // Always close this thread's device; sleep driver only if no newer session superseded us.
@@ -658,7 +736,7 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
         _ = IORegistryEntrySetCFProperty(driver, "ReportInterval" as CFString, intervalVal)
     }
 
-    private func handleHIDReport(report: UnsafePointer<UInt8>, length: Int) {
+    private func handleHIDReport(report: UnsafePointer<UInt8>, length: Int, generation: UInt64) {
         guard let parsed = Self.parseSPUReport(report, length: length) else { return }
         let now = ProcessInfo.processInfo.systemUptime
 
@@ -666,6 +744,14 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
         var deltaToPublish: Double?
         var resetStallBudget = false
 
+        // Hold lifecycleLock across the state mutation so a dying sensor thread
+        // from a previous session cannot write into the new session's ring buffer.
+        // Lock order here is lifecycleLock -> stateLock; no path nests the reverse.
+        lifecycleLock.lock()
+        guard isRunning && sensorGeneration == generation else {
+            lifecycleLock.unlock()
+            return
+        }
         stateLock.lock()
         let deltaMagnitude = gravityTracker.update(x: parsed.x, y: parsed.y, z: parsed.z, timestamp: now)
         let sample = AccelerationSample(
@@ -716,6 +802,7 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
             }
         }
         stateLock.unlock()
+        lifecycleLock.unlock()
 
         if resetStallBudget {
             lifecycleLock.lock()
@@ -772,26 +859,23 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
         currentStatus: SensorStatus,
         stallRestartAttempts: Int
     ) -> WatchdogAction {
-        if lastSampleTimestamp == 0.0 {
-            if now - startedAt >= noSampleTimeoutSeconds {
-                if case .initializing = currentStatus {
-                    return .markUnavailable
-                }
-            }
+        // Both a never-sampled sensor and a stalled active stream get the same
+        // bounded restart budget with exponential backoff (1s, 2s, 4s, 8s).
+        let referenceTimestamp = lastSampleTimestamp == 0.0 ? startedAt : lastSampleTimestamp
+        guard now - referenceTimestamp >= noSampleTimeoutSeconds else {
             return .none
         }
-
-        if now - lastSampleTimestamp >= noSampleTimeoutSeconds {
-            if stallRestartAttempts < maxStallRestartAttempts {
-                let nextAttempt = stallRestartAttempts + 1
-                let backoff = min(4.0, Double(1 << (nextAttempt - 1)))
-                return .restartAfterStall(attempt: nextAttempt, backoffSeconds: backoff)
-            }
-            if case .active = currentStatus {
-                return .markUnavailable
-            }
+        if stallRestartAttempts < maxStallRestartAttempts {
+            let nextAttempt = stallRestartAttempts + 1
+            let backoff = min(8.0, Double(1 << (nextAttempt - 1)))
+            return .restartAfterStall(attempt: nextAttempt, backoffSeconds: backoff)
         }
-        return .none
+        switch currentStatus {
+        case .initializing, .active:
+            return .markUnavailable
+        case .unavailable, .permissionDenied:
+            return .none
+        }
     }
 
     private func checkSensorHealth(startedAt: TimeInterval, generation: UInt64) {

@@ -1,0 +1,7 @@
+# winget manifest (version file). Status: ready, NOT yet submitted to
+# microsoft/winget-pkgs. Local test: winget install --manifest packaging/winget
+PackageIdentifier: SanjeevAryanUni.Klickr
+PackageVersion: 2.2.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0

@@ -139,9 +139,8 @@ fn monitor_loop(
         if !stop_handle.is_null() {
             if armed {
                 let handles = [stop_handle, reg_event];
-                let res = unsafe {
-                    WaitForMultipleObjects(2, handles.as_ptr(), 0, FALLBACK_POLL_MS)
-                };
+                let res =
+                    unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, FALLBACK_POLL_MS) };
                 if res == WAIT_OBJECT_0 {
                     if !watch_key.is_null() {
                         unsafe {
@@ -152,9 +151,8 @@ fn monitor_loop(
                 }
             } else {
                 let handles = [stop_handle];
-                let res = unsafe {
-                    WaitForMultipleObjects(1, handles.as_ptr(), 0, FALLBACK_POLL_MS)
-                };
+                let res =
+                    unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, FALLBACK_POLL_MS) };
                 if res == WAIT_OBJECT_0 {
                     if !watch_key.is_null() {
                         unsafe {
@@ -183,7 +181,10 @@ fn monitor_loop(
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 fn active_microphone_app() -> Option<String> {

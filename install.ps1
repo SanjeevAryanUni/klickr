@@ -3,10 +3,10 @@
     Installs or uninstalls Klickr for Windows 10/11 (x64) without admin rights.
 
 .EXAMPLE
-    irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1 | iex
+    irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.3.0/install.ps1 | iex
 
 .EXAMPLE
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Version v2.2.0
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Latest
 
 .EXAMPLE
     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Uninstall
@@ -14,8 +14,16 @@
 [CmdletBinding()]
 param(
     [switch]$Uninstall,
+    [switch]$Latest,
     [string]$Version = ''
 )
+
+# Release this copy of the installer belongs to. A script downloaded from a
+# release tag installs THAT release by default (not whatever is latest when
+# it runs). The main-branch copy behaves the same; pass -Latest (or
+# -Version latest) to track the newest release. Bump together with the
+# version in the Cargo.toml files / CHANGELOG.
+$EmbeddedVersion = '2.3.0'
 
 $ErrorActionPreference = 'Stop'
 
@@ -160,17 +168,18 @@ function Invoke-Install {
         throw 'Klickr for Windows requires a 64-bit (x64) version of Windows 10 or 11.'
     }
 
-    if ($Version) {
+    if ($Latest -or $Version -eq 'latest') {
+        $baseUrl = "https://github.com/$Repo/releases/latest/download"
+        $label = 'latest'
+    } else {
+        if (-not $Version) { $Version = $EmbeddedVersion }
         if ($Version -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$') {
-            throw "Invalid version tag '$Version'. Expected format like v2.0.0 or 2.0.0-rc.1."
+            throw "Invalid version tag '$Version'. Expected format like v2.2.0 or 2.2.0-rc.1."
         }
         $normalized = $Version.TrimStart('v')
         $tag = "v$normalized"
         $baseUrl = "https://github.com/$Repo/releases/download/$tag"
         $label = $tag
-    } else {
-        $baseUrl = "https://github.com/$Repo/releases/latest/download"
-        $label = 'latest'
     }
 
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("klickr-install-" + [Guid]::NewGuid().ToString('N'))

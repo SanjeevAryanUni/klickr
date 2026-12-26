@@ -77,9 +77,7 @@ pub fn is_wpctl_capture_active(output: &str) -> bool {
                 continue;
             }
             if in_audio
-                && (trimmed == "Video"
-                    || trimmed == "Settings"
-                    || trimmed.starts_with("PipeWire"))
+                && (trimmed == "Video" || trimmed == "Settings" || trimmed.starts_with("PipeWire"))
             {
                 in_audio = false;
                 subsection = AudioSubsection::None;

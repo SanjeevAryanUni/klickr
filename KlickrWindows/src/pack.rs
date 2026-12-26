@@ -203,10 +203,7 @@ pub fn is_safe_relative_path(relative_path: &str) -> bool {
     if relative_path.is_empty() {
         return false;
     }
-    if relative_path.contains('\0')
-        || relative_path.contains('\\')
-        || relative_path.contains(':')
-    {
+    if relative_path.contains('\0') || relative_path.contains('\\') || relative_path.contains(':') {
         return false;
     }
     if relative_path.starts_with('/') || relative_path.starts_with('~') {
@@ -333,7 +330,10 @@ impl Drop for StagingCleanup {
     }
 }
 
-fn collect_and_verify_audio_paths(pack: &SoundPack, source_root: &Path) -> Result<Vec<String>, String> {
+fn collect_and_verify_audio_paths(
+    pack: &SoundPack,
+    source_root: &Path,
+) -> Result<Vec<String>, String> {
     let mut unique_paths = Vec::new();
     let mut seen = HashSet::new();
     let mut has_press = false;
@@ -361,8 +361,9 @@ fn collect_and_verify_audio_paths(pack: &SoundPack, source_root: &Path) -> Resul
     if let Some(ref release_map) = pack.sounds.release {
         for paths in release_map.values() {
             for rel_path in paths {
-                let resolved = resolve_safe_path(source_root, rel_path)
-                    .ok_or_else(|| format!("Invalid or missing release audio path: '{rel_path}'"))?;
+                let resolved = resolve_safe_path(source_root, rel_path).ok_or_else(|| {
+                    format!("Invalid or missing release audio path: '{rel_path}'")
+                })?;
                 if PcmBuffer::load_wav(&resolved).is_none() {
                     return Err(format!(
                         "Audio file could not be decoded as WAV: '{rel_path}'"
@@ -379,7 +380,9 @@ fn collect_and_verify_audio_paths(pack: &SoundPack, source_root: &Path) -> Resul
         .iter()
         .any(|g| !pack.sound_paths(*g, KeyPhase::Press).is_empty());
     if !has_playable_group {
-        return Err("Sound pack manifest has no playable press key group (e.g. 'alpha').".to_string());
+        return Err(
+            "Sound pack manifest has no playable press key group (e.g. 'alpha').".to_string(),
+        );
     }
 
     Ok(unique_paths)
@@ -408,11 +411,14 @@ pub fn import_custom_pack_into(
         return Err("Symbolic links cannot be imported as sound packs.".to_string());
     }
     if !dir_meta.is_dir() {
-        return Err(format!("Selected path is not a folder: {}", source_dir.display()));
+        return Err(format!(
+            "Selected path is not a folder: {}",
+            source_dir.display()
+        ));
     }
 
-    let source_root = fs::canonicalize(source_dir)
-        .map_err(|e| format!("Failed to resolve folder path: {e}"))?;
+    let source_root =
+        fs::canonicalize(source_dir).map_err(|e| format!("Failed to resolve folder path: {e}"))?;
 
     validate_pack_tree(&source_root)?;
 
@@ -426,8 +432,8 @@ pub fn import_custom_pack_into(
         return Err("manifest.json exceeds the 2 MB size limit.".to_string());
     }
 
-    let manifest_bytes = fs::read(&manifest_path)
-        .map_err(|e| format!("Failed to read manifest.json: {e}"))?;
+    let manifest_bytes =
+        fs::read(&manifest_path).map_err(|e| format!("Failed to read manifest.json: {e}"))?;
     let mut pack: SoundPack = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| format!("Invalid manifest.json: {e}"))?;
 
@@ -484,11 +490,8 @@ pub fn import_custom_pack_into(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let staging_dir = resolved_custom_root.join(format!(
-        ".importing-{}-{}",
-        std::process::id(),
-        nanos
-    ));
+    let staging_dir =
+        resolved_custom_root.join(format!(".importing-{}-{}", std::process::id(), nanos));
     fs::create_dir_all(&staging_dir)
         .map_err(|e| format!("Failed to stage custom pack import: {e}"))?;
     let mut cleanup = StagingCleanup {
@@ -556,7 +559,9 @@ pub fn delete_custom_pack_from(
         return Err(format!("Invalid pack ID '{pack_id}'."));
     }
     if built_in_ids.contains(&pack_id.to_ascii_lowercase()) {
-        return Err(format!("Built-in sound pack '{pack_id}' cannot be removed."));
+        return Err(format!(
+            "Built-in sound pack '{pack_id}' cannot be removed."
+        ));
     }
 
     let root_meta = fs::symlink_metadata(custom_root)
@@ -765,21 +770,38 @@ mod tests {
         let packs = load_packs_from_dir(&dir, false);
         assert_eq!(packs.len(), 14, "expected 14 built-in packs");
 
-        let holy_panda = packs.iter().find(|p| p.id == "holy-panda").expect("holy-panda");
+        let holy_panda = packs
+            .iter()
+            .find(|p| p.id == "holy-panda")
+            .expect("holy-panda");
         assert_eq!(holy_panda.category_label(), "Tactile");
         assert!(holy_panda.has_release_sounds());
-        assert_eq!(holy_panda.sound_paths(KeyGroup::Alpha, KeyPhase::Press).len(), 5);
+        assert_eq!(
+            holy_panda
+                .sound_paths(KeyGroup::Alpha, KeyPhase::Press)
+                .len(),
+            5
+        );
         // Navigation maps navigation -> modifier -> alpha.
         let nav_press = holy_panda.sound_paths(KeyGroup::Navigation, KeyPhase::Press);
         let mod_press = holy_panda.sound_paths(KeyGroup::Modifier, KeyPhase::Press);
         assert_eq!(nav_press, mod_press);
 
-        let typewriter = packs.iter().find(|p| p.id == "typewriter").expect("typewriter");
+        let typewriter = packs
+            .iter()
+            .find(|p| p.id == "typewriter")
+            .expect("typewriter");
         assert!(!typewriter.has_release_sounds());
         // Missing release group MUST remain silent (never fake press audio!).
-        assert!(typewriter.sound_paths(KeyGroup::Alpha, KeyPhase::Release).is_empty());
-        assert!(typewriter.sound_paths(KeyGroup::Space, KeyPhase::Release).is_empty());
-        assert!(typewriter.sound_paths(KeyGroup::Navigation, KeyPhase::Release).is_empty());
+        assert!(typewriter
+            .sound_paths(KeyGroup::Alpha, KeyPhase::Release)
+            .is_empty());
+        assert!(typewriter
+            .sound_paths(KeyGroup::Space, KeyPhase::Release)
+            .is_empty());
+        assert!(typewriter
+            .sound_paths(KeyGroup::Navigation, KeyPhase::Release)
+            .is_empty());
     }
 
     #[test]
@@ -881,7 +903,10 @@ mod tests {
         assert_eq!(imported.category_label(), "Tactile");
         assert!(imported.is_custom);
         assert!(imported.has_release_sounds());
-        assert!(custom_root.join("custom-studio-1").join("LICENSE").is_file());
+        assert!(custom_root
+            .join("custom-studio-1")
+            .join("LICENSE")
+            .is_file());
 
         // Duplicate import rejected (via existing_ids and destination collision).
         let mut with_installed = built_ins.clone();

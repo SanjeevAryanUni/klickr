@@ -1,0 +1,30 @@
+# AUR package for Klickr (prebuilt binary). Status: ready, NOT yet
+# submitted to the AUR. Local test: cd packaging/aur && makepkg -si
+pkgname=klickr-bin
+pkgver=2.2.0
+pkgrel=1
+pkgdesc="Velocity-sensitive mechanical keyboard acoustics (prebuilt binary)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/SanjeevAryanUni/klickr"
+license=('MIT' 'CC0-1.0')
+depends=('alsa-lib')
+optdepends=('pipewire-alsa: PipeWire audio backend'
+            'systemd: user service auto-start')
+provides=('klickr')
+conflicts=('klickr')
+source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::https://github.com/SanjeevAryanUni/klickr/releases/download/v$pkgver/klickr-linux-x86_64.tar.gz")
+source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::https://github.com/SanjeevAryanUni/klickr/releases/download/v$pkgver/klickr-linux-aarch64.tar.gz")
+sha256sums_x86_64=('1947e27b11f95f53aee4df0fc9bcc48970251e494197e7fe04317f26d8648035')
+sha256sums_aarch64=('e31f871568aea4ebb67ac0e0e1f25eb6f129fe5879fe035a59583f34d3e0780a')
+
+package() {
+    install -Dm755 "$srcdir/klickr" "$pkgdir/usr/bin/klickr"
+    install -dm755 "$pkgdir/usr/share/klickr"
+    cp -a "$srcdir/SoundPacks" "$pkgdir/usr/share/klickr/SoundPacks"
+    # License/credits files ship in the tarball when present.
+    for f in LICENSE CREDITS.md README.md; do
+        if [[ -f "$srcdir/$f" ]]; then
+            install -Dm644 "$srcdir/$f" "$pkgdir/usr/share/licenses/$pkgname/$f"
+        fi
+    done
+}

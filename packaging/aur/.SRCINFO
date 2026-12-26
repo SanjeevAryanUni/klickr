@@ -1,0 +1,20 @@
+pkgbase = klickr-bin
+	pkgdesc = Velocity-sensitive mechanical keyboard acoustics (prebuilt binary)
+	pkgver = 2.2.0
+	pkgrel = 1
+	url = https://github.com/SanjeevAryanUni/klickr
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	license = CC0-1.0
+	depends = alsa-lib
+	optdepends = pipewire-alsa: PipeWire audio backend
+	optdepends = systemd: user service auto-start
+	provides = klickr
+	conflicts = klickr
+	source_x86_64 = klickr-bin-2.2.0-x86_64.tar.gz::https://github.com/SanjeevAryanUni/klickr/releases/download/v2.2.0/klickr-linux-x86_64.tar.gz
+	sha256sums_x86_64 = 1947e27b11f95f53aee4df0fc9bcc48970251e494197e7fe04317f26d8648035
+	source_aarch64 = klickr-bin-2.2.0-aarch64.tar.gz::https://github.com/SanjeevAryanUni/klickr/releases/download/v2.2.0/klickr-linux-aarch64.tar.gz
+	sha256sums_aarch64 = e31f871568aea4ebb67ac0e0e1f25eb6f129fe5879fe035a59583f34d3e0780a
+
+pkgname = klickr-bin

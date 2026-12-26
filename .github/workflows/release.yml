@@ -18,7 +18,7 @@ jobs:
       asset_version: ${{ steps.check.outputs.asset_version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify Cargo, script defaults, and tag version consistency
         id: check
@@ -73,7 +73,7 @@ jobs:
     needs: [version-check]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify sound packs
         run: python3 scripts/build_soundpacks.py --verify-only
@@ -189,7 +189,7 @@ jobs:
         run: ditto -c -k --keepParent Klickr.app Klickr-macOS-universal.zip
 
       - name: Upload macOS universal zip artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Klickr-macOS-universal-zip
           path: Klickr-macOS-universal.zip
@@ -197,7 +197,7 @@ jobs:
 
       - name: Upload notarized macOS DMG artifact (opt-in)
         if: steps.signing.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Klickr-macOS-universal-dmg
           path: Klickr-macOS-universal.dmg
@@ -208,13 +208,16 @@ jobs:
     needs: [version-check]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: KlickrWindows
 
@@ -241,7 +244,7 @@ jobs:
           Compress-Archive -Path "$stage/*" -DestinationPath "Klickr-Windows-x64.zip" -Force
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Klickr-Windows-x64
           path: Klickr-Windows-x64.zip
@@ -252,7 +255,7 @@ jobs:
     needs: [version-check]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Linux build and packaging dependencies
         run: |
@@ -260,10 +263,13 @@ jobs:
           sudo apt-get install -y libasound2-dev pkg-config rpm
 
       - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: KlickrLinux
 
@@ -301,14 +307,14 @@ jobs:
           rpm -qpl "dist-rpm/klickr-${ASSET_VERSION}-1.x86_64.rpm"
 
       - name: Upload Linux x86_64 tarball artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: klickr-linux-x86_64
           path: klickr-linux-x86_64.tar.gz
           if-no-files-found: error
 
       - name: Upload Linux x86_64 RPM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: klickr-linux-rpm-x86_64
           path: dist-rpm/klickr-*-1.x86_64.rpm
@@ -319,7 +325,7 @@ jobs:
     needs: [version-check]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Linux build and packaging dependencies
         run: |
@@ -327,10 +333,13 @@ jobs:
           sudo apt-get install -y libasound2-dev pkg-config rpm
 
       - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: KlickrLinux
 
@@ -368,14 +377,14 @@ jobs:
           rpm -qpl "dist-rpm/klickr-${ASSET_VERSION}-1.aarch64.rpm"
 
       - name: Upload Linux aarch64 tarball artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: klickr-linux-aarch64
           path: klickr-linux-aarch64.tar.gz
           if-no-files-found: error
 
       - name: Upload Linux aarch64 RPM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: klickr-linux-rpm-arm64
           path: dist-rpm/klickr-*-1.aarch64.rpm
@@ -390,10 +399,10 @@ jobs:
       attestations: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
@@ -459,7 +468,7 @@ jobs:
           fi
 
       - name: Upload combined release assets artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: klickr-release-assets
           path: release-assets/*
@@ -467,13 +476,13 @@ jobs:
 
       - name: Attest build provenance (Sigstore)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: "release-assets/*"
 
       - name: Publish GitHub Release (from CHANGELOG.md)
         if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.has_notes == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           body_path: release-notes.md
           files: |
@@ -487,7 +496,7 @@ jobs:
 
       - name: Publish GitHub Release (generated notes fallback)
         if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.has_notes != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |

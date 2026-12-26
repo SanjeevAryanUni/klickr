@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_4, SQRT_2};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hound::{SampleFormat, WavReader};
@@ -16,6 +17,14 @@ const MASTER_HEADROOM: f32 = 0.82; // ~-1.7 dB headroom before soft tanh limiter
 const OUTPUT_CEILING: f32 = 0.98; // ~-0.18 dBFS true-peak ceiling after tanh saturation
 const TILT_CUTOFF_HZ: f32 = 1200.0;
 const MAX_REVERB_MIX: f64 = 0.25;
+/// Samples over which a stolen voice fades out under its replacement
+/// (~2 ms at 48 kHz): long enough to kill the click, short enough to
+/// stay inaudible as a separate event.
+const STEAL_FADE_SAMPLES: u32 = 96;
+/// Per-frame decay applied to the held last frame while the mixer lock is
+/// contended, so a contended render buffer fades instead of cutting to
+/// digital silence (which clicks) or holding a DC level (which thumps).
+const CONTENTION_DECAY: f32 = 0.92;
 
 // Pre-allocated maximum delay buffer sizes (supports up to 192 kHz with zero render allocations).
 const COMB1_MAX_LEN: usize = 4096;
@@ -76,7 +85,11 @@ impl PcmBuffer {
                 .take(max_samples)
                 .map(|s| {
                     let v = s.ok()?;
-                    Some(if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 })
+                    Some(if v.is_finite() {
+                        v.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    })
                 })
                 .collect::<Option<Vec<f32>>>()?,
             (SampleFormat::Int, 8) => reader
@@ -97,7 +110,10 @@ impl PcmBuffer {
             (SampleFormat::Int, 32) => reader
                 .samples::<i32>()
                 .take(max_samples)
-                .map(|s| s.ok().map(|v| ((v as f32) / 2_147_483_648.0).clamp(-1.0, 1.0)))
+                .map(|s| {
+                    s.ok()
+                        .map(|v| ((v as f32) / 2_147_483_648.0).clamp(-1.0, 1.0))
+                })
                 .collect::<Option<Vec<f32>>>()?,
             _ => return None,
         };
@@ -187,7 +203,10 @@ impl LoadedPack {
                         return list;
                     }
                 }
-                self.press.get(&KeyGroup::Alpha).map(Vec::as_slice).unwrap_or(&[])
+                self.press
+                    .get(&KeyGroup::Alpha)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
             }
             // Never fall back to press buffers for a release event.
             KeyPhase::Release => self.release.get(&group).map(Vec::as_slice).unwrap_or(&[]),
@@ -221,23 +240,71 @@ struct Voice {
     gain_r: f32,
     start_seq: u64,
     active: bool,
+    // Previous (stolen) voice still fading out under the current one.
+    fade_buffer: Option<Arc<PcmBuffer>>,
+    fade_position: f64,
+    fade_rate: f64,
+    fade_gain_l: f32,
+    fade_gain_r: f32,
+    fade_remaining: u32,
+}
+
+/// Interpolated stereo sample from `buf` at `position`, advancing it by one
+/// output frame. Returns `None` once the buffer is exhausted.
+fn sample_buffer(
+    buf: &PcmBuffer,
+    position: &mut f64,
+    rate: f64,
+    gain_l: f32,
+    gain_r: f32,
+    output_rate: f64,
+) -> Option<(f32, f32)> {
+    let frame_count = buf.frame_count();
+    if frame_count == 0 {
+        return None;
+    }
+    let idx = *position as usize;
+    if idx >= frame_count {
+        return None;
+    }
+    let frac = (*position - idx as f64) as f32;
+    let base = idx * 2;
+    let l0 = buf.frames[base];
+    let r0 = buf.frames[base + 1];
+    let (l, r) = if idx + 1 < frame_count {
+        let l1 = buf.frames[base + 2];
+        let r1 = buf.frames[base + 3];
+        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+    } else {
+        // Smooth end fade on final fractional frame.
+        let fade = 1.0 - frac;
+        (l0 * fade, r0 * fade)
+    };
+    let step = (buf.sample_rate as f64 / output_rate.max(1.0)) * rate;
+    *position += step;
+    Some((l * gain_l, r * gain_r))
 }
 
 impl Voice {
-    fn start(
-        &mut self,
-        buffer: Arc<PcmBuffer>,
-        rate: f64,
-        pan: f32,
-        gain: f32,
-        start_seq: u64,
-    ) {
+    fn start(&mut self, buffer: Arc<PcmBuffer>, rate: f64, pan: f32, gain: f32, start_seq: u64) {
         let clamped_pan = pan.clamp(-1.0, 1.0);
         let theta = (clamped_pan + 1.0) * FRAC_PI_4;
         // Constant-power panning normalized so center (pan = 0.0) has unity (1.0, 1.0) gain.
         let pan_l = theta.cos() * SQRT_2;
         let pan_r = theta.sin() * SQRT_2;
 
+        // Stealing a still-sounding voice: keep it as a short fade-out tail
+        // under the new voice instead of cutting it mid-waveform (click).
+        if self.active {
+            if let Some(previous) = self.buffer.take() {
+                self.fade_buffer = Some(previous);
+                self.fade_position = self.position;
+                self.fade_rate = self.rate;
+                self.fade_gain_l = self.gain_l;
+                self.fade_gain_r = self.gain_r;
+                self.fade_remaining = STEAL_FADE_SAMPLES;
+            }
+        }
         self.buffer = Some(buffer);
         self.position = 0.0;
         self.rate = rate.max(0.25);
@@ -251,48 +318,74 @@ impl Voice {
         if !self.active {
             return None;
         }
-        let Some(ref buf) = self.buffer else {
-            self.active = false;
-            return None;
+
+        let mut out = (0.0f32, 0.0f32);
+        let mut produced = false;
+
+        // Disjoint field borrows: no Arc clone (atomic refcount) per sample.
+        let main_sample = match &self.buffer {
+            Some(buf) => sample_buffer(
+                buf,
+                &mut self.position,
+                self.rate,
+                self.gain_l,
+                self.gain_r,
+                output_rate,
+            ),
+            None => None,
         };
-
-        let frame_count = buf.frame_count();
-        if frame_count == 0 {
-            self.active = false;
-            self.buffer = None;
-            return None;
+        match main_sample {
+            Some((l, r)) => {
+                out.0 += l;
+                out.1 += r;
+                produced = true;
+                let exhausted = self
+                    .buffer
+                    .as_ref()
+                    .map(|buf| self.position >= buf.frame_count() as f64)
+                    .unwrap_or(true);
+                if exhausted {
+                    self.buffer = None;
+                }
+            }
+            None => {
+                self.buffer = None;
+            }
         }
 
-        let idx = self.position as usize;
-        if idx >= frame_count {
-            self.active = false;
-            self.buffer = None;
-            return None;
+        if self.fade_remaining > 0 {
+            // Linear ramp 1.0 -> 0.0 across the fade window.
+            let scale = self.fade_remaining as f32 / STEAL_FADE_SAMPLES as f32;
+            let fade_sample = match &self.fade_buffer {
+                Some(buf) => sample_buffer(
+                    buf,
+                    &mut self.fade_position,
+                    self.fade_rate,
+                    self.fade_gain_l * scale,
+                    self.fade_gain_r * scale,
+                    output_rate,
+                ),
+                None => None,
+            };
+            if let Some((l, r)) = fade_sample {
+                out.0 += l;
+                out.1 += r;
+                produced = true;
+            }
+            self.fade_remaining -= 1;
+            if self.fade_remaining == 0 {
+                self.fade_buffer = None;
+            }
         }
 
-        let frac = (self.position - idx as f64) as f32;
-        let base = idx * 2;
-        let l0 = buf.frames[base];
-        let r0 = buf.frames[base + 1];
-
-        let (l, r) = if idx + 1 < frame_count {
-            let l1 = buf.frames[base + 2];
-            let r1 = buf.frames[base + 3];
-            (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+        if self.buffer.is_none() && self.fade_remaining == 0 {
+            self.active = false;
+        }
+        if produced {
+            Some(out)
         } else {
-            // Smooth end fade on final fractional frame.
-            let fade = 1.0 - frac;
-            (l0 * fade, r0 * fade)
-        };
-
-        let step = (buf.sample_rate as f64 / output_rate.max(1.0)) * self.rate;
-        self.position += step;
-        if self.position >= frame_count as f64 {
-            self.active = false;
-            self.buffer = None;
+            None
         }
-
-        Some((l * self.gain_l, r * self.gain_r))
     }
 }
 
@@ -442,9 +535,8 @@ impl StereoReverb {
         }
         self.configured_rate = sr;
         let scale = sr as f64 / 48_000.0;
-        let scaled = |base_48k: usize| -> usize {
-            ((base_48k as f64 * scale).round() as usize).max(16)
-        };
+        let scaled =
+            |base_48k: usize| -> usize { ((base_48k as f64 * scale).round() as usize).max(16) };
         self.comb_l1.set_delay_len(scaled(743));
         self.comb_l2.set_delay_len(scaled(1109));
         self.comb_r1.set_delay_len(scaled(773));
@@ -642,6 +734,10 @@ impl MixerState {
 /// Thread-safe, low-latency 16-voice stereo f32 PCM mixer with zero allocations in `render`.
 pub struct Mixer {
     state: Mutex<MixerState>,
+    /// Last rendered stereo frame (f32 bits), held lock-free so a contended
+    /// `render` can fade from it instead of emitting an abrupt silence cut.
+    last_out_l: AtomicU32,
+    last_out_r: AtomicU32,
 }
 
 impl Default for Mixer {
@@ -654,6 +750,8 @@ impl Mixer {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(MixerState::new()),
+            last_out_l: AtomicU32::new(0),
+            last_out_r: AtomicU32::new(0),
         }
     }
 
@@ -712,13 +810,7 @@ impl Mixer {
         timestamp_sec: f64,
     ) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.record_telemetry_locked(
-                group,
-                phase,
-                tier,
-                velocity_multiplier,
-                timestamp_sec,
-            );
+            guard.record_telemetry_locked(group, phase, tier, velocity_multiplier, timestamp_sec);
         }
     }
 
@@ -733,10 +825,7 @@ impl Mixer {
 
     /// Returns `true` when no typing voice, preview voice, or reverb tail is active.
     pub fn is_idle(&self) -> bool {
-        self.state
-            .lock()
-            .map(|g| g.is_idle())
-            .unwrap_or(false)
+        self.state.lock().map(|g| g.is_idle()).unwrap_or(false)
     }
 
     /// Triggers a representative test keystroke (`Alpha`, `Press`, `Hard`, `vk::G`) bypassing mute.
@@ -754,6 +843,7 @@ impl Mixer {
 
     /// Triggers a keystroke sound on one of the 16 typing voices.
     /// Signature kept unchanged for `KlickrLinux` compatibility.
+    #[allow(clippy::too_many_arguments)]
     pub fn trigger_key(
         &self,
         group: KeyGroup,
@@ -862,7 +952,31 @@ impl Mixer {
             return;
         }
         let Ok(mut guard) = self.state.try_lock() else {
-            out.fill(0.0);
+            // Contended (a trigger/UI lock holder): decay the last rendered
+            // frame across this buffer rather than cutting to silence.
+            let mut held_l = f32::from_bits(self.last_out_l.load(Ordering::Relaxed));
+            let mut held_r = f32::from_bits(self.last_out_r.load(Ordering::Relaxed));
+            if !held_l.is_finite() {
+                held_l = 0.0;
+            }
+            if !held_r.is_finite() {
+                held_r = 0.0;
+            }
+            for frame in out.chunks_mut(channels) {
+                held_l *= CONTENTION_DECAY;
+                held_r *= CONTENTION_DECAY;
+                if channels == 1 || frame.len() < 2 {
+                    frame[0] = (held_l + held_r) * 0.5;
+                } else {
+                    frame[0] = held_l;
+                    frame[1] = held_r;
+                    for extra in &mut frame[2..] {
+                        *extra = 0.0;
+                    }
+                }
+            }
+            self.last_out_l.store(held_l.to_bits(), Ordering::Relaxed);
+            self.last_out_r.store(held_r.to_bits(), Ordering::Relaxed);
             return;
         };
         let state = &mut *guard;
@@ -870,6 +984,8 @@ impl Mixer {
         if state.is_idle() {
             state.lp_l = 0.0;
             state.lp_r = 0.0;
+            self.last_out_l.store(0, Ordering::Relaxed);
+            self.last_out_r.store(0, Ordering::Relaxed);
             out.fill(0.0);
             return;
         }
@@ -893,6 +1009,7 @@ impl Mixer {
 
         let mut lp_l = state.lp_l;
         let mut lp_r = state.lp_r;
+        let mut last_frame = (0.0f32, 0.0f32);
 
         for frame in out.chunks_mut(channels) {
             let mut sum_l = 0.0f32;
@@ -936,6 +1053,7 @@ impl Mixer {
 
             let out_l = mixed_l.tanh() * OUTPUT_CEILING;
             let out_r = mixed_r.tanh() * OUTPUT_CEILING;
+            last_frame = (out_l, out_r);
 
             if channels == 1 || frame.len() < 2 {
                 frame[0] = (out_l + out_r) * 0.5;
@@ -948,6 +1066,10 @@ impl Mixer {
             }
         }
 
+        self.last_out_l
+            .store(last_frame.0.to_bits(), Ordering::Relaxed);
+        self.last_out_r
+            .store(last_frame.1.to_bits(), Ordering::Relaxed);
         state.lp_l = if lp_l.is_finite() && lp_l.abs() >= 1e-7 {
             lp_l
         } else {
@@ -1010,7 +1132,15 @@ mod tests {
             volume: 0.0,
             ..AppConfig::default()
         };
-        mixer.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Slam, vk::A, 1.05, &cfg, false);
+        mixer.trigger_key(
+            KeyGroup::Alpha,
+            KeyPhase::Press,
+            VelocityTier::Slam,
+            vk::A,
+            1.05,
+            &cfg,
+            false,
+        );
         assert_eq!(mixer.active_voice_count(), 0);
 
         let mut out = vec![0.0f32; 256];
@@ -1031,18 +1161,40 @@ mod tests {
         };
 
         // Left key (Q -> pan -0.29).
-        mixer.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Slam, vk::Q, 1.05, &cfg, false);
+        mixer.trigger_key(
+            KeyGroup::Alpha,
+            KeyPhase::Press,
+            VelocityTier::Slam,
+            vk::Q,
+            1.05,
+            &cfg,
+            false,
+        );
         let mut left_out = vec![0.0f32; 64];
         mixer.render(&mut left_out, 2, 48_000);
-        assert!(left_out[0] > left_out[1], "left key should be louder on L channel");
+        assert!(
+            left_out[0] > left_out[1],
+            "left key should be louder on L channel"
+        );
 
         // Flush, then right key (P -> pan +0.25).
         let mixer_r = Mixer::new();
         mixer_r.set_pack(make_single_pack("dc", make_dc_buffer(48_000, 256, 0.5)));
-        mixer_r.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Slam, vk::P, 1.05, &cfg, false);
+        mixer_r.trigger_key(
+            KeyGroup::Alpha,
+            KeyPhase::Press,
+            VelocityTier::Slam,
+            vk::P,
+            1.05,
+            &cfg,
+            false,
+        );
         let mut right_out = vec![0.0f32; 64];
         mixer_r.render(&mut right_out, 2, 48_000);
-        assert!(right_out[1] > right_out[0], "right key should be louder on R channel");
+        assert!(
+            right_out[1] > right_out[0],
+            "right key should be louder on R channel"
+        );
     }
 
     #[test]
@@ -1059,7 +1211,15 @@ mod tests {
             let m = Mixer::new();
             m.set_pack(make_single_pack("hi", Arc::clone(&high_tone)));
             m.set_tone_balance(tone);
-            m.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Slam, vk::G, 1.05, &cfg, false);
+            m.trigger_key(
+                KeyGroup::Alpha,
+                KeyPhase::Press,
+                VelocityTier::Slam,
+                vk::G,
+                1.05,
+                &cfg,
+                false,
+            );
             let mut out = vec![0.0f32; 1024];
             m.render(&mut out, 2, 48_000);
             let energy: f32 = out.iter().map(|s| s * s).sum();
@@ -1076,7 +1236,10 @@ mod tests {
     #[test]
     fn voice_stealing_caps_active_voices_at_16() {
         let mixer = Mixer::new();
-        mixer.set_pack(make_single_pack("long", make_dc_buffer(48_000, 10_000, 0.1)));
+        mixer.set_pack(make_single_pack(
+            "long",
+            make_dc_buffer(48_000, 10_000, 0.1),
+        ));
         let cfg = AppConfig {
             volume: 0.8,
             pitch_variation: false,
@@ -1084,7 +1247,15 @@ mod tests {
         };
 
         for _ in 0..24 {
-            mixer.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Hard, vk::A, 0.9, &cfg, false);
+            mixer.trigger_key(
+                KeyGroup::Alpha,
+                KeyPhase::Press,
+                VelocityTier::Hard,
+                vk::A,
+                0.9,
+                &cfg,
+                false,
+            );
         }
         assert_eq!(mixer.active_voice_count(), VOICE_COUNT);
     }
@@ -1099,13 +1270,23 @@ mod tests {
             pitch_variation: false,
             ..AppConfig::default()
         };
-        mixer.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Slam, vk::G, 1.05, &cfg, false);
+        mixer.trigger_key(
+            KeyGroup::Alpha,
+            KeyPhase::Press,
+            VelocityTier::Slam,
+            vk::G,
+            1.05,
+            &cfg,
+            false,
+        );
 
         let mut out = vec![0.0f32; 600 * 2];
         mixer.render(&mut out, 2, 48_000);
         // 441 frames @ 44.1 kHz == 480 frames @ 48 kHz.
         let non_zero_frames = out
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .filter(|f| f[0].abs() > 0.001)
             .count();
         assert!(
@@ -1128,7 +1309,11 @@ mod tests {
         mixer.render(&mut out, 2, 48_000);
         assert!(out[0] > 0.1, "preview audio should play");
         assert_eq!(mixer.active_pack_id().as_deref(), Some("holy-panda"));
-        assert_eq!(mixer.active_voice_count(), 0, "preview must not consume typing voices");
+        assert_eq!(
+            mixer.active_voice_count(),
+            0,
+            "preview must not consume typing voices"
+        );
     }
 
     #[test]
@@ -1143,7 +1328,15 @@ mod tests {
             ..AppConfig::default()
         };
         for _ in 0..VOICE_COUNT {
-            mixer.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Slam, vk::G, 1.05, &cfg, false);
+            mixer.trigger_key(
+                KeyGroup::Alpha,
+                KeyPhase::Press,
+                VelocityTier::Slam,
+                vk::G,
+                1.05,
+                &cfg,
+                false,
+            );
         }
 
         let mut out = vec![0.0f32; 256 * 2];
@@ -1184,13 +1377,24 @@ mod tests {
             pitch_variation: false,
             ..AppConfig::default()
         };
-        mixer.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Hard, vk::G, 1.0, &cfg, false);
+        mixer.trigger_key(
+            KeyGroup::Alpha,
+            KeyPhase::Press,
+            VelocityTier::Hard,
+            vk::G,
+            1.0,
+            &cfg,
+            false,
+        );
         assert!(!mixer.is_idle());
 
         let mut played = vec![0.0f32; 64 * 2];
         mixer.render(&mut played, 2, 48_000);
         assert!(played[0] > 0.1);
-        assert!(mixer.is_idle(), "with reverb off, mixer returns idle once voice ends");
+        assert!(
+            mixer.is_idle(),
+            "with reverb off, mixer returns idle once voice ends"
+        );
 
         let mut dirty = vec![f32::NAN; 64];
         mixer.render(&mut dirty, 2, 48_000);
@@ -1229,7 +1433,15 @@ mod tests {
         let dry_mixer = Mixer::new();
         dry_mixer.set_pack(make_single_pack("imp", Arc::clone(&impulse)));
         dry_mixer.set_reverb_mix(0.0);
-        dry_mixer.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Slam, vk::G, 1.0, &cfg, false);
+        dry_mixer.trigger_key(
+            KeyGroup::Alpha,
+            KeyPhase::Press,
+            VelocityTier::Slam,
+            vk::G,
+            1.0,
+            &cfg,
+            false,
+        );
         let mut dry_head = vec![0.0f32; 256 * 2];
         dry_mixer.render(&mut dry_head, 2, 48_000);
         let mut dry_tail = vec![0.0f32; 2048 * 2];
@@ -1242,10 +1454,21 @@ mod tests {
         let wet_mixer = Mixer::new();
         wet_mixer.set_pack(make_single_pack("imp", impulse));
         wet_mixer.set_reverb_mix(0.25);
-        wet_mixer.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Slam, vk::G, 1.0, &cfg, false);
+        wet_mixer.trigger_key(
+            KeyGroup::Alpha,
+            KeyPhase::Press,
+            VelocityTier::Slam,
+            vk::G,
+            1.0,
+            &cfg,
+            false,
+        );
         let mut wet_head = vec![0.0f32; 256 * 2];
         wet_mixer.render(&mut wet_head, 2, 48_000);
-        assert!(!wet_mixer.is_idle(), "reverb tail keeps mixer active after dry voice ends");
+        assert!(
+            !wet_mixer.is_idle(),
+            "reverb tail keeps mixer active after dry voice ends"
+        );
 
         let mut wet_tail = vec![0.0f32; 2048 * 2];
         wet_mixer.render(&mut wet_tail, 2, 48_000);
@@ -1261,7 +1484,10 @@ mod tests {
         for _ in 0..24 {
             wet_mixer.render(&mut drain, 2, 48_000);
         }
-        assert!(wet_mixer.is_idle(), "reverb tail should settle cleanly to idle");
+        assert!(
+            wet_mixer.is_idle(),
+            "reverb tail should settle cleanly to idle"
+        );
     }
 
     #[test]
@@ -1293,7 +1519,13 @@ mod tests {
         assert_eq!(snap_after_drain.active_voices, 0);
 
         // Explicit record_telemetry preserves timestamp and advances seq.
-        mixer.record_telemetry(KeyGroup::Space, KeyPhase::Release, VelocityTier::Slam, 1.02, 42.5);
+        mixer.record_telemetry(
+            KeyGroup::Space,
+            KeyPhase::Release,
+            VelocityTier::Slam,
+            1.02,
+            42.5,
+        );
         let snap2 = mixer.telemetry().expect("telemetry after explicit record");
         assert!(snap2.seq > snap1.seq);
         assert_eq!(snap2.group, KeyGroup::Space);
@@ -1315,10 +1547,14 @@ mod tests {
             .join("holy-panda")
             .join("press")
             .join("alpha_1.wav");
-        let pcm = PcmBuffer::load_wav(&wav_path).expect("should decode real holy-panda alpha_1.wav");
+        let pcm =
+            PcmBuffer::load_wav(&wav_path).expect("should decode real holy-panda alpha_1.wav");
         assert_eq!(pcm.sample_rate, 44_100);
         assert!(pcm.frame_count() > 100);
-        assert!(pcm.frames.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(pcm
+            .frames
+            .iter()
+            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
     }
 
     #[test]
@@ -1342,7 +1578,9 @@ mod tests {
             123.456,
         );
 
-        let snap = mixer.telemetry().expect("telemetry recorded in single call");
+        let snap = mixer
+            .telemetry()
+            .expect("telemetry recorded in single call");
         assert_eq!(snap.seq, 1);
         assert_eq!(snap.group, KeyGroup::Space);
         assert_eq!(snap.phase, KeyPhase::Press);
@@ -1350,5 +1588,76 @@ mod tests {
         assert_eq!(snap.active_voices, 1);
         assert!((snap.velocity_multiplier - 0.94).abs() < 1e-6);
         assert!((snap.timestamp_sec - 123.456).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stolen_voice_fades_out_instead_of_cutting() {
+        let mut voice = Voice::default();
+        voice.start(make_dc_buffer(48_000, 4096, 0.8), 1.0, 0.0, 1.0, 1);
+        let (before_l, _) = voice.next_sample(48_000.0).expect("first voice sample");
+        assert!(before_l > 0.5);
+
+        // Steal with a silent buffer: output must be the old voice decaying
+        // smoothly to zero, not an instantaneous cut to silence.
+        voice.start(make_dc_buffer(48_000, 4096, 0.0), 1.0, 0.0, 1.0, 2);
+        let mut prev = before_l;
+        let mut samples = 0usize;
+        while let Some((l, _)) = voice.next_sample(48_000.0) {
+            assert!(
+                l <= prev + 1e-6,
+                "fade must decay monotonically: {prev} -> {l}"
+            );
+            assert!(
+                prev - l < 0.05,
+                "fade step too abrupt (click): {prev} -> {l}"
+            );
+            prev = l;
+            samples += 1;
+            if samples > (STEAL_FADE_SAMPLES as usize) + 8 {
+                break;
+            }
+        }
+        assert!(prev.abs() < 0.02, "fade should reach ~silence, got {prev}");
+    }
+
+    #[test]
+    fn contended_render_decays_last_frame_instead_of_silence_cut() {
+        let mixer = Mixer::new();
+        mixer.set_pack(make_single_pack("dc", make_dc_buffer(48_000, 4096, 0.8)));
+        let cfg = AppConfig {
+            volume: 0.9,
+            pitch_variation: false,
+            ..AppConfig::default()
+        };
+        mixer.trigger_key(
+            KeyGroup::Alpha,
+            KeyPhase::Press,
+            VelocityTier::Hard,
+            vk::A,
+            1.0,
+            &cfg,
+            false,
+        );
+        let mut out = [0.0f32; 64];
+        mixer.render(&mut out, 2, 48_000);
+        assert!(
+            out[62].abs() > 0.1,
+            "expected audible DC render, got {}",
+            out[62]
+        );
+
+        // Hold the mixer lock (as a trigger/UI thread would) and render:
+        // output decays from the last frame instead of cutting to zero.
+        let _held = mixer.state.lock().expect("lock mixer state");
+        let mut contended = [0.0f32; 64];
+        mixer.render(&mut contended, 2, 48_000);
+        assert!(contended[0].abs() > 0.05, "contention cut to silence");
+        assert!(
+            contended[62].abs() < contended[0].abs(),
+            "held frame must decay: {} -> {}",
+            contended[0],
+            contended[62]
+        );
+        assert!(contended.iter().all(|s| s.is_finite()));
     }
 }

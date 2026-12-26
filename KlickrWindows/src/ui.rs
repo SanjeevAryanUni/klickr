@@ -550,11 +550,21 @@ impl KlickrApp {
         // Optional inline warnings (hotkey collision / config save failure)
         if let Some(err) = self.state.hotkey_error() {
             ui.add_space(4.0);
-            inline_notice(ui, t.amber, "Global hotkey conflict — hover for details", &err);
+            inline_notice(
+                ui,
+                t.amber,
+                "Global hotkey conflict — hover for details",
+                &err,
+            );
         }
         if let Some(err) = self.state.save_error() {
             ui.add_space(4.0);
-            inline_notice(ui, t.crimson, "Could not save settings — hover for details", &err);
+            inline_notice(
+                ui,
+                t.crimson,
+                "Could not save settings — hover for details",
+                &err,
+            );
         }
 
         // First-launch subtle welcome tip
@@ -612,8 +622,7 @@ impl KlickrApp {
                         } else {
                             Color32::TRANSPARENT
                         };
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(6), fill);
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
                         if active {
                             ui.painter().rect_stroke(
                                 rect,
@@ -668,81 +677,93 @@ impl KlickrApp {
         let detail = self.state.status_detail();
         let device = self.state.audio_device_name();
 
-        let (dot_color, primary, right_note, tooltip): (Color32, String, Option<String>, Option<String>) =
-            if let Some(err) = audio_err {
-                (
-                    t.crimson,
-                    "Audio output error".to_string(),
-                    Some("Details".to_string()),
-                    Some(err),
-                )
-            } else if let Some(err) = hook_err {
-                (
-                    t.crimson,
-                    "Keyboard hook unavailable".to_string(),
-                    Some("Details".to_string()),
-                    Some(err),
-                )
-            } else {
-                match status {
-                    AppStatus::MicActive => {
-                        let app = non_empty_trimmed(&detail);
-                        let label = if let Some(name) = app {
-                            format!("Auto-muted · Mic ({})", truncate_chars(name, 16))
-                        } else {
-                            "Auto-muted · Mic active".to_string()
-                        };
-                        (t.amber, label, None, app.map(|s| format!("Microphone in use by {}", s)))
-                    }
-                    AppStatus::ExcludedApp => {
-                        let app = non_empty_trimmed(&detail);
-                        let label = if let Some(name) = app {
-                            format!("Paused · {}", truncate_chars(name, 22))
-                        } else {
-                            "Paused · Excluded app".to_string()
-                        };
-                        (
-                            t.indigo,
-                            label,
-                            None,
-                            app.map(|s| format!("Paused because {} is in Excluded Apps", s)),
-                        )
-                    }
-                    AppStatus::Muted => {
-                        let note = if cfg.hotkey_enabled {
-                            Some("Ctrl+Shift+M".to_string())
-                        } else {
-                            None
-                        };
-                        (t.slate, "Muted".to_string(), note, None)
-                    }
-                    AppStatus::Error => {
-                        let msg = non_empty_trimmed(&detail)
-                            .unwrap_or("Error — check audio & hook");
-                        (
-                            t.crimson,
-                            truncate_chars(msg, 30),
-                            None,
-                            Some(msg.to_string()),
-                        )
-                    }
-                    AppStatus::Active => {
-                        let dev_short = device.as_deref().map(|d| truncate_chars(d, 18));
-                        (t.emerald, "Active".to_string(), dev_short, device)
-                    }
+        let (dot_color, primary, right_note, tooltip): (
+            Color32,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = if let Some(err) = audio_err {
+            (
+                t.crimson,
+                "Audio output error".to_string(),
+                Some("Details".to_string()),
+                Some(err),
+            )
+        } else if let Some(err) = hook_err {
+            (
+                t.crimson,
+                "Keyboard hook unavailable".to_string(),
+                Some("Details".to_string()),
+                Some(err),
+            )
+        } else {
+            match status {
+                AppStatus::MicActive => {
+                    let app = non_empty_trimmed(&detail);
+                    let label = if let Some(name) = app {
+                        format!("Auto-muted · Mic ({})", truncate_chars(name, 16))
+                    } else {
+                        "Auto-muted · Mic active".to_string()
+                    };
+                    (
+                        t.amber,
+                        label,
+                        None,
+                        app.map(|s| format!("Microphone in use by {}", s)),
+                    )
                 }
-            };
+                AppStatus::ExcludedApp => {
+                    let app = non_empty_trimmed(&detail);
+                    let label = if let Some(name) = app {
+                        format!("Paused · {}", truncate_chars(name, 22))
+                    } else {
+                        "Paused · Excluded app".to_string()
+                    };
+                    (
+                        t.indigo,
+                        label,
+                        None,
+                        app.map(|s| format!("Paused because {} is in Excluded Apps", s)),
+                    )
+                }
+                AppStatus::Muted => {
+                    let note = if cfg.hotkey_enabled {
+                        Some("Ctrl+Shift+M".to_string())
+                    } else {
+                        None
+                    };
+                    (t.slate, "Muted".to_string(), note, None)
+                }
+                AppStatus::Error => {
+                    let msg = non_empty_trimmed(&detail).unwrap_or("Error — check audio & hook");
+                    (
+                        t.crimson,
+                        truncate_chars(msg, 30),
+                        None,
+                        Some(msg.to_string()),
+                    )
+                }
+                AppStatus::Active => {
+                    let dev_short = device.as_deref().map(|d| truncate_chars(d, 18));
+                    (t.emerald, "Active".to_string(), dev_short, device)
+                }
+            }
+        };
 
         let frame_resp = Frame::new()
             .fill(with_alpha(dot_color, if t.is_dark { 22 } else { 18 }))
-            .stroke(Stroke::new(1.0_f32, with_alpha(dot_color, if t.is_dark { 72 } else { 64 })))
+            .stroke(Stroke::new(
+                1.0_f32,
+                with_alpha(dot_color, if t.is_dark { 72 } else { 64 }),
+            ))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 3.8, dot_color);
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.8, dot_color);
                     ui.label(
                         RichText::new(primary)
                             .size(11.5)
@@ -814,7 +835,8 @@ impl KlickrApp {
                 } else {
                     t.text_muted
                 };
-                ui.painter().circle_filled(dot_rect.center(), 3.2, dot_color);
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.2, dot_color);
                 section_label(ui, "LIVE TELEMETRY", t);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     pill_badge(
@@ -905,7 +927,12 @@ impl KlickrApp {
         });
     }
 
-    fn render_master_sound_card(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, dirty: &mut bool) {
+    fn render_master_sound_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &mut AppConfig,
+        dirty: &mut bool,
+    ) {
         let t = self.theme;
         card_frame(ui, t, |ui| {
             section_label(ui, "MASTER SOUND", t);
@@ -984,9 +1011,7 @@ impl KlickrApp {
                         && ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Reset")
-                                        .size(10.0)
-                                        .color(t.text_secondary),
+                                    RichText::new("Reset").size(10.0).color(t.text_secondary),
                                 )
                                 .fill(t.bg_elevated)
                                 .stroke(Stroke::new(1.0_f32, t.border))
@@ -1025,7 +1050,11 @@ impl KlickrApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Thock (warm)").size(10.5).color(t.text_muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("Clack (crisp)").size(10.5).color(t.text_muted));
+                    ui.label(
+                        RichText::new("Clack (crisp)")
+                            .size(10.5)
+                            .color(t.text_muted),
+                    );
                 });
             });
 
@@ -1108,14 +1137,18 @@ impl KlickrApp {
                 } else {
                     format!("{}/{}", filtered_count, total_count)
                 };
-                pill_badge(ui, &count_text, t.text_secondary, t.bg_elevated, t.border, true);
+                pill_badge(
+                    ui,
+                    &count_text,
+                    t.text_secondary,
+                    t.bg_elevated,
+                    t.border,
+                    true,
+                );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let import_btn = egui::Button::new(
-                        RichText::new("+ Import…")
-                            .size(11.5)
-                            .strong()
-                            .color(t.blue),
+                        RichText::new("+ Import…").size(11.5).strong().color(t.blue),
                     )
                     .fill(with_alpha(t.blue, if t.is_dark { 24 } else { 18 }))
                     .stroke(Stroke::new(1.0_f32, with_alpha(t.blue, 95)))
@@ -1142,11 +1175,11 @@ impl KlickrApp {
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&fb.message)
-                                    .size(11.0)
-                                    .color(if fb.is_error { accent } else { t.text_primary }),
-                            );
+                            ui.label(RichText::new(&fb.message).size(11.0).color(if fb.is_error {
+                                accent
+                            } else {
+                                t.text_primary
+                            }));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if icon_close_button(ui, t.text_secondary, "Dismiss message") {
                                     self.import_feedback = None;
@@ -1160,7 +1193,11 @@ impl KlickrApp {
 
             // Search box with optional clear button
             ui.horizontal(|ui| {
-                let clear_reserve = if self.pack_search.is_empty() { 0.0 } else { 24.0 };
+                let clear_reserve = if self.pack_search.is_empty() {
+                    0.0
+                } else {
+                    24.0
+                };
                 let edit_w = (ui.available_width() - clear_reserve).max(80.0);
                 ui.add_sized(
                     [edit_w, 26.0],
@@ -1274,7 +1311,11 @@ impl KlickrApp {
                                 // Left clickable select region
                                 let info_w = (ui.available_width()
                                     - if pack.is_custom {
-                                        if is_confirming_delete { 98.0 } else { 56.0 }
+                                        if is_confirming_delete {
+                                            98.0
+                                        } else {
+                                            56.0
+                                        }
                                     } else {
                                         30.0
                                     })
@@ -1408,8 +1449,11 @@ impl KlickrApp {
                                             {
                                                 delete_id = Some(pack.id.clone());
                                             }
-                                            if icon_close_button(ui, t.text_secondary, "Cancel delete")
-                                            {
+                                            if icon_close_button(
+                                                ui,
+                                                t.text_secondary,
+                                                "Cancel delete",
+                                            ) {
                                                 self.confirm_delete_pack_id = None;
                                             }
                                         } else if trash_icon_button(ui, t) {
@@ -1475,8 +1519,7 @@ impl KlickrApp {
                             } else {
                                 Color32::TRANSPARENT
                             };
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(6), fill);
+                            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
                             if active {
                                 ui.painter().rect_stroke(
                                     rect,
@@ -1490,7 +1533,11 @@ impl KlickrApp {
                                 Align2::CENTER_CENTER,
                                 label,
                                 egui::FontId::proportional(12.0),
-                                if active { t.text_primary } else { t.text_secondary },
+                                if active {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                },
                             );
                             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                                 cfg.velocity_mode = mode;
@@ -1521,12 +1568,13 @@ impl KlickrApp {
             ui.add_enabled_ui(cadence_on, |ui| {
                 let mut sens = cfg.sensitivity.clamp(0.4, 2.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Sensitivity")
-                            .size(12.5)
-                            .strong()
-                            .color(if cadence_on { t.text_primary } else { t.text_muted }),
-                    );
+                    ui.label(RichText::new("Sensitivity").size(12.5).strong().color(
+                        if cadence_on {
+                            t.text_primary
+                        } else {
+                            t.text_muted
+                        },
+                    ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{:.2}×", sens))
@@ -1740,7 +1788,12 @@ impl KlickrApp {
 
             if let Some(err) = self.state.hotkey_error() {
                 ui.add_space(4.0);
-                inline_notice(ui, t.amber, "Ctrl+Shift+M unavailable — hover for details", &err);
+                inline_notice(
+                    ui,
+                    t.amber,
+                    "Ctrl+Shift+M unavailable — hover for details",
+                    &err,
+                );
             }
         });
 
@@ -1784,11 +1837,7 @@ impl KlickrApp {
                                 let display = if app.title.trim().is_empty() {
                                     app.exe_name.clone()
                                 } else {
-                                    format!(
-                                        "{} — {}",
-                                        app.exe_name,
-                                        truncate_chars(&app.title, 20)
-                                    )
+                                    format!("{} — {}", app.exe_name, truncate_chars(&app.title, 20))
                                 };
                                 let resp = ui.add_enabled(
                                     !already,
@@ -1926,7 +1975,12 @@ impl KlickrApp {
             });
             if let Some(err) = &self.autostart_error {
                 ui.add_space(4.0);
-                inline_notice(ui, t.crimson, "Startup setting failed — hover for details", err);
+                inline_notice(
+                    ui,
+                    t.crimson,
+                    "Startup setting failed — hover for details",
+                    err,
+                );
             }
         });
 
@@ -2050,7 +2104,8 @@ impl KlickrApp {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(screen, CornerRadius::same(0), t.scrim);
+                ui.painter()
+                    .rect_filled(screen, CornerRadius::same(0), t.scrim);
                 if resp.clicked() {
                     scrim_clicked = true;
                 }
@@ -2294,9 +2349,13 @@ impl eframe::App for KlickrApp {
                     .show(ui, |ui| match self.tab {
                         Tab::Play => self.render_play_tab(ctx, ui, &mut cfg, &mut dirty),
                         Tab::Feel => self.render_feel_tab(ui, &mut cfg, &mut dirty),
-                        Tab::Rules => {
-                            self.render_rules_tab(ctx, ui, &mut cfg, &mut dirty, &mut hotkey_changed)
-                        }
+                        Tab::Rules => self.render_rules_tab(
+                            ctx,
+                            ui,
+                            &mut cfg,
+                            &mut dirty,
+                            &mut hotkey_changed,
+                        ),
                     });
             });
 
@@ -2327,9 +2386,10 @@ fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
     if let Ok(segoe_bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
-        fonts
-            .font_data
-            .insert("segoe_ui".to_owned(), Arc::new(FontData::from_owned(segoe_bytes)));
+        fonts.font_data.insert(
+            "segoe_ui".to_owned(),
+            Arc::new(FontData::from_owned(segoe_bytes)),
+        );
         if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
             family.insert(0, "segoe_ui".to_owned());
         }
@@ -2368,7 +2428,9 @@ fn open_config_file() {
             .arg(format!("/select,{}", path.display()))
             .spawn();
     } else if let Some(parent) = path.parent() {
-        let _ = std::process::Command::new("explorer.exe").arg(parent).spawn();
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(parent)
+            .spawn();
     }
 }
 
@@ -2521,7 +2583,11 @@ fn pill_switch(
     } else {
         rect.left() + knob_r + 3.0
     };
-    let knob_color = if *on { Color32::WHITE } else { theme.text_secondary };
+    let knob_color = if *on {
+        Color32::WHITE
+    } else {
+        theme.text_secondary
+    };
     ui.painter()
         .circle_filled(Pos2::new(knob_x, rect.center().y), knob_r, knob_color);
 
@@ -2554,27 +2620,48 @@ fn speaker_toggle_button(ui: &mut egui::Ui, muted: bool, theme: Theme) -> bool {
         Pos2::new(c.x - 2.5, c.y + 2.5),
         Pos2::new(c.x - 5.5, c.y + 2.5),
     ];
-    ui.painter().add(Shape::convex_polygon(cone, color, Stroke::NONE));
+    ui.painter()
+        .add(Shape::convex_polygon(cone, color, Stroke::NONE));
     if muted {
         let s = Stroke::new(1.5_f32, color);
-        ui.painter()
-            .line_segment([Pos2::new(c.x + 3.5, c.y - 2.5), Pos2::new(c.x + 7.5, c.y + 2.5)], s);
-        ui.painter()
-            .line_segment([Pos2::new(c.x + 7.5, c.y - 2.5), Pos2::new(c.x + 3.5, c.y + 2.5)], s);
+        ui.painter().line_segment(
+            [
+                Pos2::new(c.x + 3.5, c.y - 2.5),
+                Pos2::new(c.x + 7.5, c.y + 2.5),
+            ],
+            s,
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(c.x + 7.5, c.y - 2.5),
+                Pos2::new(c.x + 3.5, c.y + 2.5),
+            ],
+            s,
+        );
     } else {
         let s = Stroke::new(1.3_f32, color);
         ui.painter().line_segment(
-            [Pos2::new(c.x + 4.0, c.y - 2.8), Pos2::new(c.x + 4.0, c.y + 2.8)],
+            [
+                Pos2::new(c.x + 4.0, c.y - 2.8),
+                Pos2::new(c.x + 4.0, c.y + 2.8),
+            ],
             s,
         );
         ui.painter().line_segment(
-            [Pos2::new(c.x + 6.5, c.y - 4.4), Pos2::new(c.x + 6.5, c.y + 4.4)],
+            [
+                Pos2::new(c.x + 6.5, c.y - 4.4),
+                Pos2::new(c.x + 6.5, c.y + 4.4),
+            ],
             s,
         );
     }
-    resp.on_hover_text(if muted { "Restore volume" } else { "Mute volume" })
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .clicked()
+    resp.on_hover_text(if muted {
+        "Restore volume"
+    } else {
+        "Mute volume"
+    })
+    .on_hover_cursor(CursorIcon::PointingHand)
+    .clicked()
 }
 
 fn preview_icon_button(ui: &mut egui::Ui, theme: Theme) -> bool {
@@ -2588,7 +2675,14 @@ fn preview_icon_button(ui: &mut egui::Ui, theme: Theme) -> bool {
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(6),
-        Stroke::new(1.0_f32, if resp.hovered() { theme.blue } else { theme.border }),
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() {
+                theme.blue
+            } else {
+                theme.border
+            },
+        ),
         StrokeKind::Inside,
     );
     let c = rect.center();
@@ -2640,18 +2734,41 @@ fn trash_icon_button(ui: &mut egui::Ui, theme: Theme) -> bool {
     };
     let s = Stroke::new(1.25_f32, color);
     // Lid + handle
-    ui.painter()
-        .line_segment([Pos2::new(c.x - 4.5, c.y - 3.0), Pos2::new(c.x + 4.5, c.y - 3.0)], s);
-    ui.painter()
-        .line_segment([Pos2::new(c.x - 2.0, c.y - 4.8), Pos2::new(c.x + 2.0, c.y - 4.8)], s);
+    ui.painter().line_segment(
+        [
+            Pos2::new(c.x - 4.5, c.y - 3.0),
+            Pos2::new(c.x + 4.5, c.y - 3.0),
+        ],
+        s,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(c.x - 2.0, c.y - 4.8),
+            Pos2::new(c.x + 2.0, c.y - 4.8),
+        ],
+        s,
+    );
     // Can body
-    let body = Rect::from_min_max(Pos2::new(c.x - 3.3, c.y - 1.5), Pos2::new(c.x + 3.3, c.y + 4.8));
+    let body = Rect::from_min_max(
+        Pos2::new(c.x - 3.3, c.y - 1.5),
+        Pos2::new(c.x + 3.3, c.y + 4.8),
+    );
     ui.painter()
         .rect_stroke(body, CornerRadius::same(1), s, StrokeKind::Inside);
-    ui.painter()
-        .line_segment([Pos2::new(c.x - 1.0, c.y + 0.2), Pos2::new(c.x - 1.0, c.y + 3.2)], s);
-    ui.painter()
-        .line_segment([Pos2::new(c.x + 1.0, c.y + 0.2), Pos2::new(c.x + 1.0, c.y + 3.2)], s);
+    ui.painter().line_segment(
+        [
+            Pos2::new(c.x - 1.0, c.y + 0.2),
+            Pos2::new(c.x - 1.0, c.y + 3.2),
+        ],
+        s,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(c.x + 1.0, c.y + 0.2),
+            Pos2::new(c.x + 1.0, c.y + 3.2),
+        ],
+        s,
+    );
     resp.on_hover_text("Remove custom pack")
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
@@ -2666,10 +2783,20 @@ fn icon_close_button(ui: &mut egui::Ui, color: Color32, tooltip: &str) -> bool {
         color
     };
     let s = Stroke::new(1.4_f32, stroke_color);
-    ui.painter()
-        .line_segment([Pos2::new(c.x - 3.2, c.y - 3.2), Pos2::new(c.x + 3.2, c.y + 3.2)], s);
-    ui.painter()
-        .line_segment([Pos2::new(c.x + 3.2, c.y - 3.2), Pos2::new(c.x - 3.2, c.y + 3.2)], s);
+    ui.painter().line_segment(
+        [
+            Pos2::new(c.x - 3.2, c.y - 3.2),
+            Pos2::new(c.x + 3.2, c.y + 3.2),
+        ],
+        s,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(c.x + 3.2, c.y - 3.2),
+            Pos2::new(c.x - 3.2, c.y + 3.2),
+        ],
+        s,
+    );
     resp.on_hover_text(tooltip)
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
@@ -2689,14 +2816,44 @@ fn paint_up_down_arrows(painter: &egui::Painter, center: Pos2, color: Color32) {
     let s = Stroke::new(1.15_f32, color);
     // Up arrow (left)
     let lx = center.x - 3.2;
-    painter.line_segment([Pos2::new(lx, center.y + 3.5), Pos2::new(lx, center.y - 3.5)], s);
-    painter.line_segment([Pos2::new(lx - 2.0, center.y - 1.5), Pos2::new(lx, center.y - 3.5)], s);
-    painter.line_segment([Pos2::new(lx + 2.0, center.y - 1.5), Pos2::new(lx, center.y - 3.5)], s);
+    painter.line_segment(
+        [Pos2::new(lx, center.y + 3.5), Pos2::new(lx, center.y - 3.5)],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(lx - 2.0, center.y - 1.5),
+            Pos2::new(lx, center.y - 3.5),
+        ],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(lx + 2.0, center.y - 1.5),
+            Pos2::new(lx, center.y - 3.5),
+        ],
+        s,
+    );
     // Down arrow (right)
     let rx = center.x + 3.2;
-    painter.line_segment([Pos2::new(rx, center.y - 3.5), Pos2::new(rx, center.y + 3.5)], s);
-    painter.line_segment([Pos2::new(rx - 2.0, center.y + 1.5), Pos2::new(rx, center.y + 3.5)], s);
-    painter.line_segment([Pos2::new(rx + 2.0, center.y + 1.5), Pos2::new(rx, center.y + 3.5)], s);
+    painter.line_segment(
+        [Pos2::new(rx, center.y - 3.5), Pos2::new(rx, center.y + 3.5)],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rx - 2.0, center.y + 1.5),
+            Pos2::new(rx, center.y + 3.5),
+        ],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rx + 2.0, center.y + 1.5),
+            Pos2::new(rx, center.y + 3.5),
+        ],
+        s,
+    );
 }
 
 fn paint_shield(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
@@ -2708,8 +2865,17 @@ fn paint_shield(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
         Pos2::new(center.x - r * 0.65, center.y + r * 0.25),
         Pos2::new(center.x - r * 0.78, center.y - r * 0.58),
     ];
-    painter.add(Shape::convex_polygon(pts, with_alpha(color, 36), Stroke::new(1.3_f32, color)));
-    paint_checkmark(painter, Pos2::new(center.x, center.y + 0.5), r * 0.95, color);
+    painter.add(Shape::convex_polygon(
+        pts,
+        with_alpha(color, 36),
+        Stroke::new(1.3_f32, color),
+    ));
+    paint_checkmark(
+        painter,
+        Pos2::new(center.x, center.y + 0.5),
+        r * 0.95,
+        color,
+    );
 }
 
 fn paint_mini_pill(
@@ -2723,9 +2889,17 @@ fn paint_mini_pill(
     let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(9.5), fg);
     let w = galley.size().x + 10.0;
     let h = 14.0;
-    let rect = Rect::from_min_size(Pos2::new(left_center.x, left_center.y - h * 0.5), Vec2::new(w, h));
+    let rect = Rect::from_min_size(
+        Pos2::new(left_center.x, left_center.y - h * 0.5),
+        Vec2::new(w, h),
+    );
     painter.rect_filled(rect, CornerRadius::same(4), bg);
-    painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
     painter.galley(
         Pos2::new(rect.left() + 5.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -2755,7 +2929,11 @@ fn paint_velocity_bars(
             Pos2::new(x + bar_w, rect.bottom()),
         );
         let fill = if lit {
-            mix_color(idle_fill, active_color, (0.35 + 0.65 * intensity).clamp(0.0, 1.0))
+            mix_color(
+                idle_fill,
+                active_color,
+                (0.35 + 0.65 * intensity).clamp(0.0, 1.0),
+            )
         } else if idx < active_level {
             with_alpha(active_color, 55)
         } else {
@@ -2766,7 +2944,14 @@ fn paint_velocity_bars(
         ui.painter().rect_stroke(
             bar_rect,
             CornerRadius::same(2),
-            Stroke::new(1.0_f32, if lit { with_alpha(active_color, 180) } else { border }),
+            Stroke::new(
+                1.0_f32,
+                if lit {
+                    with_alpha(active_color, 180)
+                } else {
+                    border
+                },
+            ),
             StrokeKind::Inside,
         );
     }
@@ -2819,8 +3004,8 @@ fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use klickr::pack::ManifestSounds;
+    use std::collections::HashMap;
 
     fn linearize_channel(c: u8) -> f64 {
         let s = c as f64 / 255.0;

@@ -21,6 +21,8 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
     private static let previewReleaseDelaySeconds: TimeInterval = 0.09
     private static let maxReverbMix: Double = 0.25
     private static let maxPreviewCacheEntries = 8
+    /// Queued clicks older than this are dropped instead of arriving late.
+    public static let maxQueuedPlaybackAgeSeconds: TimeInterval = 0.080
     private static let restartCooldownSeconds: TimeInterval = 1.5
     private static let maxAutoRestartAttempts = 5
 
@@ -346,6 +348,9 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
     private struct PreviewCacheKey: Hashable, Sendable {
         let packId: String
         let sampleRate: Double
+        /// Path + size + mtime of the preview press/release files, so a pack
+        /// removed and re-imported under the same ID cannot serve stale audio.
+        let contentFingerprint: String
     }
 
     private struct PreviewCacheEntry {
@@ -369,6 +374,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
     private var lastLoadErrorValue: String?
     private var loadGeneration: UInt64 = 0
     private var previewGeneration: UInt64 = 0
+    private var playbackGeneration: UInt64 = 0
     private var roundRobinState: [BufferKey: RoundRobinState] = [:]
     private var mixState = MixState()
     private var previewCache: [PreviewCacheKey: PreviewCacheEntry] = [:]
@@ -495,6 +501,30 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         )
     }
 
+    /// Drops every click currently queued on the playback queue (called on
+    /// mute / pause transitions and monitor stop).
+    public func invalidateQueuedPlayback() {
+        stateLock.lock()
+        playbackGeneration &+= 1
+        stateLock.unlock()
+    }
+
+    /// Pure stale/mute guard for queued playback, evaluated at play time.
+    public static func shouldPlayQueuedSound(
+        enqueuedAt: TimeInterval,
+        now: TimeInterval,
+        isEnabled: Bool,
+        bypassEnabled: Bool,
+        maxAgeSeconds: TimeInterval = 0.080
+    ) -> Bool {
+        if !bypassEnabled && !isEnabled {
+            return false
+        }
+        guard enqueuedAt.isFinite, now.isFinite else { return false }
+        let age = now - enqueuedAt
+        return age >= -0.01 && age <= max(0, maxAgeSeconds)
+    }
+
     public func testSound(group: KeyGroup = .alpha, phase: KeyPhase = .press) {
         let settings = AppSettings.shared.snapshot()
         guard settings.volume > 0.001 else { return }
@@ -508,6 +538,30 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             settings: settings,
             bypassEnabled: true
         )
+    }
+
+    /// Evicts cached preview audio for a pack (call on remove / re-import /
+    /// restore) and cancels any in-flight preview decode for it.
+    public func invalidatePreviewCache(packId: String) {
+        stateLock.lock()
+        previewGeneration &+= 1
+        pendingPreviewReleaseWorkItem?.cancel()
+        pendingPreviewReleaseWorkItem = nil
+        let normalizedId = packId.lowercased()
+        previewCache = previewCache.filter { $0.key.packId.lowercased() != normalizedId }
+        previewCacheOrder.removeAll { $0.packId.lowercased() == normalizedId }
+        stateLock.unlock()
+    }
+
+    private static func previewContentFingerprint(for pack: SoundPack) -> String {
+        func describe(_ url: URL?) -> String {
+            guard let url else { return "none" }
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = values?.fileSize ?? -1
+            let modified = values?.contentModificationDate?.timeIntervalSince1970 ?? -1
+            return "\(url.path)|\(size)|\(modified)"
+        }
+        return describe(previewURL(for: pack)) + "#" + describe(previewReleaseURL(for: pack))
     }
 
     public func preview(pack: SoundPack) {
@@ -528,7 +582,11 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         }
 
         let format = activeGraph.canonicalFormat
-        let cacheKey = PreviewCacheKey(packId: pack.id, sampleRate: format.sampleRate)
+        let cacheKey = PreviewCacheKey(
+            packId: pack.id,
+            sampleRate: format.sampleRate,
+            contentFingerprint: Self.previewContentFingerprint(for: pack)
+        )
 
         stateLock.lock()
         let cached = previewCache[cacheKey]
@@ -561,13 +619,15 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             let entry = PreviewCacheEntry(press: pressBuffer, release: releaseBuffer)
 
             self.stateLock.lock()
-            self.previewCache[cacheKey] = entry
-            self.touchPreviewCacheKeyLocked(cacheKey)
-            while self.previewCacheOrder.count > Self.maxPreviewCacheEntries {
-                let evicted = self.previewCacheOrder.removeFirst()
-                self.previewCache.removeValue(forKey: evicted)
-            }
             let isLatestPreview = (self.previewGeneration == generation)
+            if isLatestPreview {
+                self.previewCache[cacheKey] = entry
+                self.touchPreviewCacheKeyLocked(cacheKey)
+                while self.previewCacheOrder.count > Self.maxPreviewCacheEntries {
+                    let evicted = self.previewCacheOrder.removeFirst()
+                    self.previewCache.removeValue(forKey: evicted)
+                }
+            }
             let currentGraph = self.graph
             self.stateLock.unlock()
 
@@ -667,6 +727,11 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             : 1.0
         guard releaseScale > 0.001 else { return }
 
+        let enqueuedAt = ProcessInfo.processInfo.systemUptime
+        stateLock.lock()
+        let generation = playbackGeneration
+        stateLock.unlock()
+
         // Dispatch audio lock acquisition & AVAudioPlayerNode scheduling off CGEventTap callback thread.
         playbackQueue.async { [weak self] in
             self?.performPlayOnPlaybackQueue(
@@ -676,7 +741,10 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
                 keyCode: keyCode,
                 volumeMultiplier: volumeMultiplier,
                 settings: settings,
-                releaseScale: releaseScale
+                releaseScale: releaseScale,
+                bypassEnabled: bypassEnabled,
+                enqueuedAt: enqueuedAt,
+                generation: generation
             )
         }
     }
@@ -688,8 +756,30 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         keyCode: UInt16,
         volumeMultiplier: Double,
         settings: SettingsSnapshot,
-        releaseScale: Float
+        releaseScale: Float,
+        bypassEnabled: Bool,
+        enqueuedAt: TimeInterval,
+        generation: UInt64
     ) {
+        // Re-check at play time: drop clicks queued before a mute/pause
+        // (generation bump), clicks that went stale in a backlog, and clicks
+        // whose release sounds were disabled while queued.
+        stateLock.lock()
+        let generationIsCurrent = playbackGeneration == generation
+        stateLock.unlock()
+        guard generationIsCurrent else { return }
+
+        let freshSettings = AppSettings.shared.snapshot()
+        guard Self.shouldPlayQueuedSound(
+            enqueuedAt: enqueuedAt,
+            now: ProcessInfo.processInfo.systemUptime,
+            isEnabled: freshSettings.isEnabled,
+            bypassEnabled: bypassEnabled
+        ) else { return }
+        if !bypassEnabled && phase == .release && !freshSettings.releaseEnabled {
+            return
+        }
+
         stateLock.lock()
         guard let activeGraph = graph else {
             stateLock.unlock()
@@ -786,12 +876,17 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         var pressBuffers: [KeyGroup: [AVAudioPCMBuffer]] = [:]
         var releaseBuffers: [KeyGroup: [AVAudioPCMBuffer]] = [:]
         var decodedByPath: [URL: AVAudioPCMBuffer] = [:]
+        var failedFileNames: [String] = []
+        var failedPaths: Set<String> = []
 
         func buffer(for url: URL) -> AVAudioPCMBuffer? {
             if let existing = decodedByPath[url] {
                 return existing
             }
             guard let converted = Self.loadAndConvertPCMBuffer(from: url, targetFormat: format) else {
+                if failedPaths.insert(url.path).inserted {
+                    failedFileNames.append(url.lastPathComponent)
+                }
                 return nil
             }
             decodedByPath[url] = converted
@@ -816,7 +911,9 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         }
 
         guard !pressBuffers.isEmpty else {
-            let errorText = "Sound pack '\(pack.name)' contains no playable press audio files."
+            let errorText = Self.partialPackWarning(packName: pack.name, failedFileNames: failedFileNames)
+                .map { $0 + " No playable press audio files were loaded." }
+                ?? "Sound pack '\(pack.name)' contains no playable press audio files."
             var shouldPublish = false
             stateLock.lock()
             if loadGeneration == generation {
@@ -848,13 +945,26 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             decodeAndInstallPack(pack, format: activeFormat, generation: generation)
             return
         }
+        // A partially-decoded pack still installs, but the failed files are
+        // surfaced instead of silently clearing the error.
+        let warning = Self.partialPackWarning(packName: pack.name, failedFileNames: failedFileNames)
         loadedPack = newLoadedPack
         loadedPackIdValue = pack.id
         lastWorkingPack = pack
-        lastLoadErrorValue = nil
+        lastLoadErrorValue = warning
         roundRobinState.removeAll(keepingCapacity: true)
         stateLock.unlock()
-        publishLoadError(nil)
+        publishLoadError(warning)
+    }
+
+    /// User-visible warning naming files that failed to decode, or nil when
+    /// every referenced file loaded.
+    public static func partialPackWarning(packName: String, failedFileNames: [String]) -> String? {
+        guard !failedFileNames.isEmpty else { return nil }
+        let shown = failedFileNames.prefix(3).joined(separator: ", ")
+        let remainder = failedFileNames.count - min(3, failedFileNames.count)
+        let suffix = remainder > 0 ? " (+\(remainder) more)" : ""
+        return "Sound pack '\(packName)' loaded with \(failedFileNames.count) unreadable file(s): \(shown)\(suffix)."
     }
 
     private func publishLoadError(_ message: String?) {

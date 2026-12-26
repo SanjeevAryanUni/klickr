@@ -416,6 +416,7 @@ public struct SoundPackPicker: View {
         Task.detached(priority: .userInitiated) {
             do {
                 let imported = try PackLibrary.shared.importCustomPack(from: url)
+                SoundEngine.shared.invalidatePreviewCache(packId: imported.id)
                 await MainActor.run {
                     isImporting = false
                     selectedPackId = imported.id
@@ -437,6 +438,7 @@ public struct SoundPackPicker: View {
         do {
             let wasSelected = (selectedPackId == pack.id)
             try PackLibrary.shared.beginTimedRemoval(id: pack.id, wasSelected: wasSelected, undoWindow: 5.0)
+            SoundEngine.shared.invalidatePreviewCache(packId: pack.id)
             importError = nil
             importSuccessMessage = nil
             if wasSelected, let fallback = PackLibrary.shared.packs.first {
@@ -453,6 +455,7 @@ public struct SoundPackPicker: View {
     private func undoCustomPackRemoval() {
         do {
             guard let restored = try PackLibrary.shared.undoPendingRemoval() else { return }
+            SoundEngine.shared.invalidatePreviewCache(packId: restored.pack.id)
             importError = nil
             if restored.wasSelected {
                 selectedPackId = restored.pack.id

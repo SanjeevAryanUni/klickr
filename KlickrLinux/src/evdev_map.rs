@@ -358,12 +358,30 @@ mod tests {
             assert_eq!(KeyGroup::pan_position(vk_code), 0.32);
         }
 
-        assert_eq!(KeyGroup::from_vk(evdev_to_vk(code::KEY_SPACE).unwrap()), KeyGroup::Space);
-        assert_eq!(KeyGroup::from_vk(evdev_to_vk(code::KEY_ENTER).unwrap()), KeyGroup::Enter);
-        assert_eq!(KeyGroup::from_vk(evdev_to_vk(code::KEY_KPENTER).unwrap()), KeyGroup::Enter);
-        assert_eq!(KeyGroup::from_vk(evdev_to_vk(code::KEY_BACKSPACE).unwrap()), KeyGroup::Backspace);
-        assert_eq!(KeyGroup::from_vk(evdev_to_vk(code::KEY_LEFTCTRL).unwrap()), KeyGroup::Modifier);
-        assert_eq!(KeyGroup::from_vk(evdev_to_vk(code::KEY_UP).unwrap()), KeyGroup::Navigation);
+        assert_eq!(
+            KeyGroup::from_vk(evdev_to_vk(code::KEY_SPACE).unwrap()),
+            KeyGroup::Space
+        );
+        assert_eq!(
+            KeyGroup::from_vk(evdev_to_vk(code::KEY_ENTER).unwrap()),
+            KeyGroup::Enter
+        );
+        assert_eq!(
+            KeyGroup::from_vk(evdev_to_vk(code::KEY_KPENTER).unwrap()),
+            KeyGroup::Enter
+        );
+        assert_eq!(
+            KeyGroup::from_vk(evdev_to_vk(code::KEY_BACKSPACE).unwrap()),
+            KeyGroup::Backspace
+        );
+        assert_eq!(
+            KeyGroup::from_vk(evdev_to_vk(code::KEY_LEFTCTRL).unwrap()),
+            KeyGroup::Modifier
+        );
+        assert_eq!(
+            KeyGroup::from_vk(evdev_to_vk(code::KEY_UP).unwrap()),
+            KeyGroup::Navigation
+        );
         assert!(KeyGroup::pan_position(evdev_to_vk(code::KEY_Q).unwrap()) < 0.0);
         assert!(KeyGroup::pan_position(evdev_to_vk(code::KEY_P).unwrap()) > 0.0);
     }

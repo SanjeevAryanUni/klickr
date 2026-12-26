@@ -186,9 +186,26 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
 
     public let telemetrySubject = PassthroughSubject<KeystrokeTelemetry, Never>()
 
+    /// A release that arrived while its press classification was deferred; flushed
+    /// (in order) once the press has been classified and played.
+    private struct DeferredRelease {
+        let group: KeyGroup
+        let keyCode: UInt16
+        let settings: SettingsSnapshot
+        let timestamp: TimeInterval
+        let expectedGeneration: UInt64?
+    }
+
+    private let classificationQueue = DispatchQueue(
+        label: "com.klickr.velocity-classification",
+        qos: .userInteractive
+    )
+
     private let stateLock = NSLock()
     private var keyStateTracker = KeyStateTracker()
     private var lastPressTierByKeyCode: [UInt16: VelocityTier] = [:]
+    private var pendingDeferredPressCountByKeyCode: [UInt16: Int] = [:]
+    private var deferredReleasesByKeyCode: [UInt16: [DeferredRelease]] = [:]
     private var frontmostBundleId: String?
     private var frontmostAppName: String = "Current App"
     private var cachedStatus: MonitorStatus = .disabled
@@ -280,11 +297,61 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
 
     public static func shouldTapBeEnabled(for status: MonitorStatus) -> Bool {
         switch status {
-        case .disabled, .pausedMicActive, .pausedExcludedApp:
+        case .disabled, .pausedMicActive, .pausedExcludedApp, .pausedSecureInput:
+            // Secure input included: password-field keycodes are not received at
+            // all while paused. The 1s secure-input poll re-enables the tap when
+            // secure input ends.
             return false
-        case .active, .pausedSecureInput, .permissionRequired, .error:
+        case .active, .permissionRequired, .error:
             return true
         }
+    }
+
+    /// Pure status resolution. In particular, when both permissions are granted
+    /// but the tap failed for a non-permission reason, this reports `.error`
+    /// (or the live paused/active state when the NSEvent fallback is listening)
+    /// instead of falsely claiming permissions are missing.
+    public static func resolveMonitorStatus(
+        isEnabled: Bool,
+        hasTap: Bool,
+        hasFallback: Bool,
+        accessibility: Bool,
+        inputMonitoring: Bool,
+        micActive: Bool,
+        secureInput: Bool,
+        excludedAppName: String?,
+        tapErrorMessage: String?,
+        isTapStarting: Bool = false
+    ) -> MonitorStatus {
+        if !isEnabled {
+            return .disabled
+        }
+        if let tapErrorMessage, !hasTap && !hasFallback && !isTapStarting {
+            return .error(tapErrorMessage)
+        }
+        if !hasTap && isTapStarting && !(accessibility && inputMonitoring) {
+            return .permissionRequired(accessibility: accessibility, inputMonitoring: inputMonitoring)
+        }
+        if !hasTap && !hasFallback && !isTapStarting {
+            if accessibility && inputMonitoring {
+                return .error("Keyboard listener couldn't start. Try restarting Klickr.")
+            }
+            return .permissionRequired(accessibility: accessibility, inputMonitoring: inputMonitoring)
+        }
+        if !hasTap && !isTapStarting && !(accessibility && inputMonitoring) {
+            // Fallback is listening, but global typing still needs permissions.
+            return .permissionRequired(accessibility: accessibility, inputMonitoring: inputMonitoring)
+        }
+        if micActive {
+            return .pausedMicActive
+        }
+        if secureInput {
+            return .pausedSecureInput
+        }
+        if let excludedAppName {
+            return .pausedExcludedApp(appName: excludedAppName)
+        }
+        return .active
     }
 
     /// Converts a `CGEventGetTimestamp` nanosecond value onto `ProcessInfo.processInfo.systemUptime`
@@ -393,9 +460,13 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
             CFRunLoopWakeUp(runLoop)
         }
 
+        SoundEngine.shared.invalidateQueuedPlayback()
+
         stateLock.lock()
         keyStateTracker.reset()
         lastPressTierByKeyCode.removeAll()
+        pendingDeferredPressCountByKeyCode.removeAll()
+        deferredReleasesByKeyCode.removeAll()
         lastLocalKeyDownTimestamp = -1
         lastLocalKeyDownCode = .max
         tapErrorMessage = nil
@@ -439,6 +510,7 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         lifecycleLock.lock()
         let hasTap = eventTap != nil
         let hasFallback = globalMonitor != nil || localMonitor != nil
+        let isTapStarting = tapThread != nil && eventTap == nil
         lifecycleLock.unlock()
 
         stateLock.lock()
@@ -450,32 +522,44 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
 
         let micActive = settings.autoMuteOnMic && micInUse
         let secureInput = IsSecureEventInputEnabled()
+        let excludedAppName = Self.isExcludedApp(bundleId: bundleId, excludedBundleIds: settings.excludedBundleIds)
+            ? appName
+            : nil
 
-        let nextStatus: MonitorStatus
-        if !settings.isEnabled {
-            nextStatus = .disabled
-        } else if let errorMessage = errorMessage, !hasTap && !hasFallback {
-            nextStatus = .error(errorMessage)
-        } else if !hasTap {
-            nextStatus = .permissionRequired(accessibility: ax, inputMonitoring: im)
-        } else if micActive {
-            nextStatus = .pausedMicActive
-        } else if secureInput {
-            nextStatus = .pausedSecureInput
-        } else if Self.isExcludedApp(bundleId: bundleId, excludedBundleIds: settings.excludedBundleIds) {
-            nextStatus = .pausedExcludedApp(appName: appName)
-        } else {
-            nextStatus = .active
-        }
+        let nextStatus = Self.resolveMonitorStatus(
+            isEnabled: settings.isEnabled,
+            hasTap: hasTap,
+            hasFallback: hasFallback,
+            accessibility: ax,
+            inputMonitoring: im,
+            micActive: micActive,
+            secureInput: secureInput,
+            excludedAppName: excludedAppName,
+            tapErrorMessage: errorMessage,
+            isTapStarting: isTapStarting
+        )
+
+        stateLock.lock()
+        let previousStatus = cachedStatus
+        stateLock.unlock()
 
         switch nextStatus {
         case .disabled, .pausedMicActive, .pausedSecureInput, .pausedExcludedApp:
             resetTrackerState()
-        default:
-            break
+            // Pause the 800 Hz sensor alongside the tap, and drop any clicks
+            // still queued in the audio engine from before the pause.
+            AccelerometerReader.shared.setMonitorPaused(true)
+            if previousStatus != nextStatus {
+                SoundEngine.shared.invalidateQueuedPlayback()
+            }
+        case .active, .permissionRequired, .error:
+            AccelerometerReader.shared.setMonitorPaused(false)
         }
 
-        if nextStatus == .pausedSecureInput {
+        // Poll while enabled (not only while already in secure input) so entry
+        // into a password field is detected — and the tap disabled — without
+        // waiting for a keystroke, and exit re-enables the tap within ~1s.
+        if settings.isEnabled {
             startSecureInputPollTimer()
         } else {
             stopSecureInputPollTimer()
@@ -608,6 +692,8 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         stateLock.lock()
         keyStateTracker.reset(initialModifierFlags: currentFlags)
         lastPressTierByKeyCode.removeAll()
+        pendingDeferredPressCountByKeyCode.removeAll()
+        deferredReleasesByKeyCode.removeAll()
         stateLock.unlock()
     }
 
@@ -636,8 +722,12 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
 
             let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 guard let self = self else { return }
-                if !IsSecureEventInputEnabled() {
-                    self.stopSecureInputPollTimer()
+                let secureInput = IsSecureEventInputEnabled()
+                self.stateLock.lock()
+                let current = self.cachedStatus
+                self.stateLock.unlock()
+                if (current == .active && secureInput)
+                    || (current == .pausedSecureInput && !secureInput) {
                     self.refreshEffectiveStatus()
                 }
             }
@@ -928,6 +1018,17 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         )
     }
 
+    /// NSEvent fallback / popover audition may only process events while the
+    /// effective status is a listening one — not while muted or paused
+    /// (mic / secure input / excluded app), where events are dropped unread.
+    private func shouldProcessFallbackEvent() -> Bool {
+        guard isMonitorStarted() else { return false }
+        stateLock.lock()
+        let current = cachedStatus
+        stateLock.unlock()
+        return Self.shouldTapBeEnabled(for: current)
+    }
+
     /// Ensures pre-TCC audition still fires when `AppDelegate`'s popover keyDown monitor
     /// consumes a keystroke to suppress `NSBeep()` before `localMonitor` sees it.
     public func handleLocalAuditionKeyDown(
@@ -936,7 +1037,7 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         modifierFlags: NSEvent.ModifierFlags,
         eventTimestamp: TimeInterval
     ) {
-        guard !hasActiveTap, isMonitorStarted() else { return }
+        guard !hasActiveTap, shouldProcessFallbackEvent() else { return }
         guard shouldProcessLocalKeyDown(keyCode: keyCode, eventTimestamp: eventTimestamp) else { return }
         let cgFlags = CGEventFlags(rawValue: UInt64(modifierFlags.rawValue))
         let fallbackNow = ProcessInfo.processInfo.systemUptime
@@ -956,7 +1057,7 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
     }
 
     private func handleNSEvent(_ event: NSEvent) {
-        guard isMonitorStarted() else { return }
+        guard shouldProcessFallbackEvent() else { return }
         let type: CGEventType
         let isAutoRepeat: Bool
         switch event.type {
@@ -1001,6 +1102,16 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         expectedGeneration: UInt64? = nil
     ) {
         guard isMonitorStarted(expectedGeneration: expectedGeneration) else { return }
+        // Capture the current generation even for fallback events so a deferred
+        // press cannot play into a later stop/start session.
+        let generation: UInt64
+        if let expectedGeneration {
+            generation = expectedGeneration
+        } else {
+            lifecycleLock.lock()
+            generation = tapGeneration
+            lifecycleLock.unlock()
+        }
         let settings = AppSettings.shared.snapshot()
         guard settings.isEnabled else { return }
 
@@ -1071,40 +1182,212 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
 
         let group = KeyGroup.from(keyCode: keyCode)
 
-        let tier: VelocityTier
-        let volumeMultiplier: Double
-        let impactG: Double?
-        let sourceDescription: String
-
-        if decision.phase == .press {
-            let result = VelocityClassifier.shared.classify(
-                timestamp: timestamp,
-                keyCode: keyCode,
-                keyGroup: group,
-                mode: settings.velocityMode,
-                settings: settings,
-                isRepeat: decision.isRepeat
-            )
-            tier = result.tier
-            volumeMultiplier = result.volumeMultiplier
-            impactG = result.impactG
-            sourceDescription = result.sourceDescription
-
+        if decision.phase == .release {
+            // A release that beats its deferred press classification is queued
+            // and flushed right after the press, preserving press/release order
+            // and the remembered press tier.
             stateLock.lock()
-            lastPressTierByKeyCode[keyCode] = tier
+            let hasPendingPress = (pendingDeferredPressCountByKeyCode[keyCode] ?? 0) > 0
+            if hasPendingPress {
+                deferredReleasesByKeyCode[keyCode, default: []].append(
+                    DeferredRelease(
+                        group: group,
+                        keyCode: keyCode,
+                        settings: settings,
+                        timestamp: timestamp,
+                        expectedGeneration: generation
+                    )
+                )
+            }
             stateLock.unlock()
-        } else {
-            tier = rememberedPressTier ?? .medium
-            volumeMultiplier = 1.0
-            impactG = nil
-            sourceDescription = "Release"
+            if hasPendingPress {
+                return
+            }
+            emitPlay(
+                group: group,
+                phase: .release,
+                tier: rememberedPressTier ?? .medium,
+                keyCode: keyCode,
+                volumeMultiplier: 1.0,
+                impactG: nil,
+                sourceDescription: "Release",
+                settings: settings,
+                timestamp: timestamp,
+                expectedGeneration: generation
+            )
+            return
         }
 
+        // Accelerometer mode with a live sensor: defer classification ~10ms so
+        // the post-impact samples inside the lookahead window exist before the
+        // peak is read. Cadence/fixed modes (and sensor-unavailable fallback)
+        // classify immediately with no added latency.
+        if settings.velocityMode == .accelerometer
+            && AccelerometerReader.shared.isHardwareSensorActive {
+            stateLock.lock()
+            pendingDeferredPressCountByKeyCode[keyCode, default: 0] += 1
+            stateLock.unlock()
+
+            let delay = AccelerometerReader.classificationDelay(
+                eventTimestamp: timestamp,
+                now: ProcessInfo.processInfo.systemUptime
+            )
+            let isRepeat = decision.isRepeat
+            classificationQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.completeDeferredPress(
+                    keyCode: keyCode,
+                    group: group,
+                    isRepeat: isRepeat,
+                    settings: settings,
+                    timestamp: timestamp,
+                    expectedGeneration: generation
+                )
+            }
+            return
+        }
+
+        let result = VelocityClassifier.shared.classify(
+            timestamp: timestamp,
+            keyCode: keyCode,
+            keyGroup: group,
+            mode: settings.velocityMode,
+            settings: settings,
+            isRepeat: decision.isRepeat
+        )
+        stateLock.lock()
+        lastPressTierByKeyCode[keyCode] = result.tier
+        stateLock.unlock()
+
+        emitPlay(
+            group: group,
+            phase: .press,
+            tier: result.tier,
+            keyCode: keyCode,
+            volumeMultiplier: result.volumeMultiplier,
+            impactG: result.impactG,
+            sourceDescription: result.sourceDescription,
+            settings: settings,
+            timestamp: timestamp,
+            expectedGeneration: generation
+        )
+    }
+
+    private func completeDeferredPress(
+        keyCode: UInt16,
+        group: KeyGroup,
+        isRepeat: Bool,
+        settings: SettingsSnapshot,
+        timestamp: TimeInterval,
+        expectedGeneration: UInt64?
+    ) {
+        // Re-check lifecycle and pause gates at play time: a mute / mic /
+        // secure-input / excluded-app transition inside the 10ms window wins.
+        guard isMonitorStarted(expectedGeneration: expectedGeneration),
+              isPlayableNow() else {
+            finishDeferredPress(keyCode: keyCode, pressTier: nil, playQueuedReleases: false)
+            return
+        }
+
+        let result = VelocityClassifier.shared.classify(
+            timestamp: timestamp,
+            keyCode: keyCode,
+            keyGroup: group,
+            mode: settings.velocityMode,
+            settings: settings,
+            isRepeat: isRepeat
+        )
+        stateLock.lock()
+        lastPressTierByKeyCode[keyCode] = result.tier
+        stateLock.unlock()
+
+        emitPlay(
+            group: group,
+            phase: .press,
+            tier: result.tier,
+            keyCode: keyCode,
+            volumeMultiplier: result.volumeMultiplier,
+            impactG: result.impactG,
+            sourceDescription: result.sourceDescription,
+            settings: settings,
+            timestamp: timestamp,
+            expectedGeneration: expectedGeneration
+        )
+        finishDeferredPress(keyCode: keyCode, pressTier: result.tier, playQueuedReleases: true)
+    }
+
+    private func finishDeferredPress(
+        keyCode: UInt16,
+        pressTier: VelocityTier?,
+        playQueuedReleases: Bool
+    ) {
+        stateLock.lock()
+        let remaining = max(0, (pendingDeferredPressCountByKeyCode[keyCode] ?? 1) - 1)
+        if remaining == 0 {
+            pendingDeferredPressCountByKeyCode.removeValue(forKey: keyCode)
+        } else {
+            pendingDeferredPressCountByKeyCode[keyCode] = remaining
+        }
+        let queuedReleases = remaining == 0
+            ? (deferredReleasesByKeyCode.removeValue(forKey: keyCode) ?? [])
+            : []
+        stateLock.unlock()
+
+        guard playQueuedReleases else { return }
+        for release in queuedReleases {
+            emitPlay(
+                group: release.group,
+                phase: .release,
+                tier: pressTier ?? .medium,
+                keyCode: release.keyCode,
+                volumeMultiplier: 1.0,
+                impactG: nil,
+                sourceDescription: "Release",
+                settings: release.settings,
+                timestamp: release.timestamp,
+                expectedGeneration: release.expectedGeneration
+            )
+        }
+    }
+
+    /// Fresh pause-gate check used when a deferred press reaches play time.
+    private func isPlayableNow() -> Bool {
+        let fresh = AppSettings.shared.snapshot()
+        guard fresh.isEnabled else { return false }
+
+        stateLock.lock()
+        let micInUse = cachedMicInUse
+        let bundleId = frontmostBundleId
+        stateLock.unlock()
+
+        if fresh.autoMuteOnMic && micInUse {
+            return false
+        }
+        if IsSecureEventInputEnabled() {
+            return false
+        }
+        if Self.isExcludedApp(bundleId: bundleId, excludedBundleIds: fresh.excludedBundleIds) {
+            return false
+        }
+        return true
+    }
+
+    private func emitPlay(
+        group: KeyGroup,
+        phase: KeyPhase,
+        tier: VelocityTier,
+        keyCode: UInt16,
+        volumeMultiplier: Double,
+        impactG: Double?,
+        sourceDescription: String,
+        settings: SettingsSnapshot,
+        timestamp: TimeInterval,
+        expectedGeneration: UInt64?
+    ) {
         guard isMonitorStarted(expectedGeneration: expectedGeneration) else { return }
 
         SoundEngine.shared.play(
             group: group,
-            phase: decision.phase,
+            phase: phase,
             tier: tier,
             keyCode: keyCode,
             volumeMultiplier: volumeMultiplier,
@@ -1114,7 +1397,7 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         let telemetry = KeystrokeTelemetry(
             keyGroup: group,
             keyCode: keyCode,
-            phase: decision.phase,
+            phase: phase,
             velocityTier: tier,
             volumeMultiplier: volumeMultiplier,
             impactG: impactG,

@@ -6,9 +6,29 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use std::os::unix::io::AsRawFd;
 
 use evdev::{Device, InputEventKind, Key};
+
+/// evdev 0.12 has no `Device::set_nonblocking`; flip O_NONBLOCK via fcntl
+/// on the device fd so reader threads can poll the stop flag and be joined.
+fn set_device_nonblocking(device: &Device) -> std::io::Result<()> {
+    let fd = device.as_raw_fd();
+    // SAFETY: fd is owned by `device` and stays valid for this call;
+    // F_GETFL/F_SETFL only read/modify the file status flags.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 use klickr::config::AppConfig;
 use klickr::keygroup::{KeyEventDecision, KeyGroup, KeyPhase, KeyStateTracker};
@@ -20,6 +40,16 @@ use crate::{AppState, AppStatus};
 
 const DEV_INPUT_DIR: &str = "/dev/input";
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a permission-denied or non-keyboard node is skipped before being
+/// re-opened. Opening every mouse/denied node every scan is pure waste;
+/// 15 s still notices a replugged keyboard or fixed permissions promptly.
+const NODE_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
+/// Reader poll cadence once the device is non-blocking. Short enough that
+/// added keystroke latency stays ~1 ms average, long enough to idle cheaply.
+const READER_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Reader thread handles with a joinable flag (false = detached fallback).
+type ReaderHandles = Arc<Mutex<Vec<(JoinHandle<()>, bool)>>>;
 
 pub struct TrackerState {
     keys: KeyStateTracker,
@@ -57,6 +87,10 @@ pub struct EvdevMonitor {
     wake_signal: Arc<(Mutex<bool>, Condvar)>,
     tracker: SharedTracker,
     scanner_handle: Option<JoinHandle<()>>,
+    /// Per-device reader handles with a joinable flag: readers whose device
+    /// could not be set non-blocking may block in `read()` indefinitely and
+    /// must be detached rather than joined (joining would hang shutdown).
+    reader_handles: ReaderHandles,
 }
 
 impl EvdevMonitor {
@@ -65,6 +99,8 @@ impl EvdevMonitor {
         let wake_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let tracker = Arc::new(Mutex::new(TrackerState::new()));
         let active_paths: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+        let reader_handles: ReaderHandles = Arc::new(Mutex::new(Vec::new()));
+        let thread_readers = Arc::clone(&reader_handles);
 
         let thread_stop = Arc::clone(&stop_flag);
         let thread_wake = Arc::clone(&wake_signal);
@@ -73,7 +109,14 @@ impl EvdevMonitor {
         let scanner_handle = thread::Builder::new()
             .name("klickr-evdev-scan".to_string())
             .spawn(move || {
-                scanner_loop(state, thread_stop, thread_wake, thread_tracker, active_paths);
+                scanner_loop(
+                    state,
+                    thread_stop,
+                    thread_wake,
+                    thread_tracker,
+                    active_paths,
+                    thread_readers,
+                );
             })
             .ok();
 
@@ -82,6 +125,7 @@ impl EvdevMonitor {
             wake_signal,
             tracker,
             scanner_handle,
+            reader_handles,
         }
     }
 
@@ -99,8 +143,22 @@ impl EvdevMonitor {
         if let Some(handle) = self.scanner_handle.take() {
             let _ = handle.join();
         }
-        // Per-device reader threads block in kernel read() for 0.0% idle CPU and
-        // exit on the next event or immediately when the process terminates.
+        // Readers run non-blocking (see scanner_loop), so they observe the
+        // stop flag within READER_POLL_INTERVAL and can be joined cleanly:
+        // no leaked threads holding device FDs across an in-process restart.
+        // The rare reader whose device refused non-blocking mode is detached
+        // instead — it exits on the next event or at process termination,
+        // and joining it could hang shutdown forever.
+        let handles = self
+            .reader_handles
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for (handle, joinable) in handles {
+            if joinable {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -120,7 +178,7 @@ pub fn reset_keys(tracker: &SharedTracker) {
 fn is_event_node(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .map_or(false, |name| {
+        .is_some_and(|name| {
             name.starts_with("event")
                 && name.len() > 5
                 && name[5..].bytes().all(|b| b.is_ascii_digit())
@@ -128,9 +186,9 @@ fn is_event_node(path: &Path) -> bool {
 }
 
 fn is_keyboard_device(device: &Device) -> bool {
-    device.supported_keys().map_or(false, |keys| {
-        keys.contains(Key::KEY_A) && keys.contains(Key::KEY_ENTER)
-    })
+    device
+        .supported_keys()
+        .is_some_and(|keys| keys.contains(Key::KEY_A) && keys.contains(Key::KEY_ENTER))
 }
 
 fn scanner_loop(
@@ -139,8 +197,12 @@ fn scanner_loop(
     wake_signal: Arc<(Mutex<bool>, Condvar)>,
     tracker: SharedTracker,
     active_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    reader_handles: ReaderHandles,
 ) {
     let mut warned_permission = false;
+    // Nodes that were denied or are not keyboards, with last-check time, so
+    // the 2 s hot-plug scan does not re-open every mouse/denied node forever.
+    let mut skipped_nodes: HashMap<PathBuf, Instant> = HashMap::new();
 
     while !stop_flag.load(Ordering::Acquire) {
         let mut denied_count = 0usize;
@@ -153,6 +215,13 @@ fn scanner_loop(
                 .collect();
             paths.sort();
 
+            // Prune finished reader handles so the vec cannot grow unboundedly
+            // across hot-plug cycles.
+            if let Ok(mut handles) = reader_handles.lock() {
+                handles.retain(|(handle, _)| !handle.is_finished());
+            }
+            skipped_nodes.retain(|_, checked| checked.elapsed() < NODE_RECHECK_INTERVAL);
+
             for path in paths {
                 if stop_flag.load(Ordering::Acquire) {
                     return;
@@ -164,12 +233,31 @@ fn scanner_loop(
                 if already_active {
                     continue;
                 }
+                if skipped_nodes.contains_key(&path) {
+                    // Denied/non-keyboard node checked recently; recheck after
+                    // NODE_RECHECK_INTERVAL (retain() above expires entries).
+                    continue;
+                }
 
                 match Device::open(&path) {
                     Ok(device) => {
                         if !is_keyboard_device(&device) {
+                            skipped_nodes.insert(path, Instant::now());
                             continue;
                         }
+                        // Non-blocking reads let stop() join reader threads
+                        // instead of leaking them blocked in kernel read().
+                        let joinable = match set_device_nonblocking(&device) {
+                            Ok(()) => true,
+                            Err(err) => {
+                                eprintln!(
+                                    "[klickr] Warning: could not set {} non-blocking ({err}); \
+                                     reader will be detached on shutdown",
+                                    path.display()
+                                );
+                                false
+                            }
+                        };
                         if let Ok(mut set) = active_paths.lock() {
                             if !set.insert(path.clone()) {
                                 continue;
@@ -193,17 +281,27 @@ fn scanner_loop(
                             .spawn(move || {
                                 reader_loop(device, r_path, r_state, r_stop, r_tracker, r_active);
                             });
-                        if let Err(err) = spawn_res {
-                            if let Ok(mut set) = active_paths.lock() {
-                                set.remove(&path_for_cleanup);
+                        match spawn_res {
+                            Ok(handle) => {
+                                if let Ok(mut handles) = reader_handles.lock() {
+                                    handles.push((handle, joinable));
+                                }
                             }
-                            eprintln!("[klickr] Failed to spawn evdev reader thread: {err}");
+                            Err(err) => {
+                                if let Ok(mut set) = active_paths.lock() {
+                                    set.remove(&path_for_cleanup);
+                                }
+                                eprintln!("[klickr] Failed to spawn evdev reader thread: {err}");
+                            }
                         }
                     }
                     Err(err) if err.kind() == ErrorKind::PermissionDenied => {
                         denied_count += 1;
+                        skipped_nodes.insert(path, Instant::now());
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        skipped_nodes.insert(path, Instant::now());
+                    }
                 }
             }
         }
@@ -214,7 +312,7 @@ fn scanner_loop(
                 "[klickr] Permission denied reading /dev/input/event* devices.\n\
                  Add your user to the `input` group and log out/in (or reboot):\n\
                  \n  sudo usermod -aG input \"$USER\"\n\
-                 \nRetrying automatically every 2 seconds..."
+                 \nRetrying automatically (denied nodes are rechecked every 15 seconds)..."
             );
             warned_permission = true;
         } else if active_count > 0 {
@@ -261,7 +359,8 @@ fn reader_loop(
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
+                // Non-blocking device: brief poll so stop() can join us.
+                thread::sleep(READER_POLL_INTERVAL);
             }
             Err(_) => {
                 // Device disconnected (e.g. ENODEV on USB unplug).
@@ -289,7 +388,8 @@ fn handle_key_event(
         return;
     };
 
-    let cfg = state.config_snapshot();
+    // Arc snapshot: no AppConfig clone per keystroke.
+    let cfg = state.config_snapshot_arc();
     let Ok(mut guard) = tracker.lock() else {
         return;
     };
@@ -340,7 +440,9 @@ fn handle_key_event(
     drop(guard);
 
     state.set_status(AppStatus::Active);
-    state.mixer.trigger_key(
+    // Real monotonic timestamp (was trigger_key's hard-coded 0.0, which made
+    // Linux telemetry timestamps meaningless).
+    state.mixer.trigger_key_with_time(
         decision.group,
         decision.phase,
         vel.tier,
@@ -348,6 +450,7 @@ fn handle_key_event(
         vel.volume_multiplier,
         &cfg,
         false,
+        now_sec,
     );
 }
 
@@ -398,12 +501,9 @@ fn classify_key_decision(
                     cfg.sensitivity,
                 )
             } else {
-                guard.velocity.classify(
-                    now_sec,
-                    decision.group,
-                    cfg.velocity_mode,
-                    cfg.sensitivity,
-                )
+                guard
+                    .velocity
+                    .classify(now_sec, decision.group, cfg.velocity_mode, cfg.sensitivity)
             };
             if !is_repeat && !decision.is_repeat {
                 guard.active_velocities.insert(vk_code, vel);
@@ -483,6 +583,7 @@ fn current_user_in_input_group() -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use klickr::keygroup::vk;
@@ -493,18 +594,16 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.release_enabled = true;
 
-        let (_, press_a) = classify_key_decision(&mut guard, vk::A, true, false, 1.00, &cfg)
-            .expect("press A");
-        let (_, press_s) = classify_key_decision(&mut guard, vk::S, true, false, 1.08, &cfg)
-            .expect("press S");
+        let (_, press_a) =
+            classify_key_decision(&mut guard, vk::A, true, false, 1.00, &cfg).expect("press A");
+        let (_, press_s) =
+            classify_key_decision(&mut guard, vk::S, true, false, 1.08, &cfg).expect("press S");
         let ewma_after_presses = guard.velocity.ewma_interval();
 
         let (rel_a_dec, rel_a_vel) =
-            classify_key_decision(&mut guard, vk::A, false, false, 1.90, &cfg)
-                .expect("release A");
+            classify_key_decision(&mut guard, vk::A, false, false, 1.90, &cfg).expect("release A");
         let (rel_s_dec, rel_s_vel) =
-            classify_key_decision(&mut guard, vk::S, false, false, 2.50, &cfg)
-                .expect("release S");
+            classify_key_decision(&mut guard, vk::S, false, false, 2.50, &cfg).expect("release S");
 
         assert_eq!(rel_a_dec.phase, KeyPhase::Release);
         assert_eq!(rel_s_dec.phase, KeyPhase::Release);
@@ -524,15 +623,14 @@ mod tests {
         cfg.play_key_repeat = true;
         cfg.release_enabled = true;
 
-        let (_, press_a) = classify_key_decision(&mut guard, vk::A, true, false, 1.00, &cfg)
-            .expect("press A");
-        let (_, _) = classify_key_decision(&mut guard, vk::S, true, false, 1.12, &cfg)
-            .expect("press S");
+        let (_, press_a) =
+            classify_key_decision(&mut guard, vk::A, true, false, 1.00, &cfg).expect("press A");
+        let (_, _) =
+            classify_key_decision(&mut guard, vk::S, true, false, 1.12, &cfg).expect("press S");
         let ewma_before = guard.velocity.ewma_interval();
 
-        let (rep_dec, rep_vel) =
-            classify_key_decision(&mut guard, vk::A, true, true, 1.60, &cfg)
-                .expect("repeat A when enabled");
+        let (rep_dec, rep_vel) = classify_key_decision(&mut guard, vk::A, true, true, 1.60, &cfg)
+            .expect("repeat A when enabled");
         assert!(rep_dec.is_repeat);
         assert_eq!(rep_vel, press_a);
         assert!((guard.velocity.ewma_interval() - ewma_before).abs() < 1e-12);

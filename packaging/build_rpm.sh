@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-RAW_VERSION="${VERSION:-2.2.0}"
+RAW_VERSION="${VERSION:-2.3.0}"
 RPM_ARCH="${RPM_ARCH:-x86_64}"
 BIN_PATH="$ROOT_DIR/KlickrLinux/target/release/klickr"
 PACKS_DIR="$ROOT_DIR/Klickr/Sources/KlickrCore/Resources/SoundPacks"
@@ -17,7 +17,7 @@ usage() {
 Usage: ./packaging/build_rpm.sh [--version <ver>] [--arch <arch>] [--bin <path>] [--out-dir <dir>]
 
 Options:
-  --version <ver>   Package version (default: 2.2.0; leading "v" stripped,
+  --version <ver>   Package version (default: 2.3.0; leading "v" stripped,
                     pre-release "-" converted to "~" in RPM metadata and "."
                     in the emitted asset filename for GitHub Releases parity).
   --arch <arch>     Target RPM architecture: x86_64 or aarch64

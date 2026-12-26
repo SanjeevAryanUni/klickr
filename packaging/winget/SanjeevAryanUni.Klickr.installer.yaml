@@ -1,0 +1,13 @@
+PackageIdentifier: SanjeevAryanUni.Klickr
+PackageVersion: 2.2.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: klickr.exe
+    PortableCommandAlias: klickr
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/SanjeevAryanUni/klickr/releases/download/v2.2.0/Klickr-Windows-x64.zip
+    InstallerSha256: B6BD3617C9D8CEE14C9952892249A9E7CF1BDB6AB479F0B3108438D12B2B90BF
+ManifestType: installer
+ManifestVersion: 1.6.0

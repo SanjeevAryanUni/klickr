@@ -314,7 +314,7 @@ final class V220Tests: XCTestCase {
     }
 
     func testAccelerometerWatchdogStallRestartAndBoundedBackoff() {
-        // Never received samples while initializing after timeout -> unavailable
+        // Never received samples while initializing after timeout -> bounded restart
         XCTAssertEqual(
             AccelerometerReader.evaluateWatchdogHealth(
                 lastSampleTimestamp: 0.0,
@@ -322,6 +322,32 @@ final class V220Tests: XCTestCase {
                 now: 13.0,
                 currentStatus: .initializing,
                 stallRestartAttempts: 0
+            ),
+            .restartAfterStall(attempt: 1, backoffSeconds: 1.0)
+        )
+
+        // Repeated attempts back off exponentially (1s, 2s, 4s, 8s)
+        for (attempts, expectedBackoff) in [(1, 2.0), (2, 4.0), (3, 8.0)] {
+            XCTAssertEqual(
+                AccelerometerReader.evaluateWatchdogHealth(
+                    lastSampleTimestamp: 0.0,
+                    startedAt: 10.0,
+                    now: 13.0,
+                    currentStatus: .initializing,
+                    stallRestartAttempts: attempts
+                ),
+                .restartAfterStall(attempt: attempts + 1, backoffSeconds: expectedBackoff)
+            )
+        }
+
+        // Never-sampled sensor with exhausted budget -> unavailable
+        XCTAssertEqual(
+            AccelerometerReader.evaluateWatchdogHealth(
+                lastSampleTimestamp: 0.0,
+                startedAt: 10.0,
+                now: 13.0,
+                currentStatus: .initializing,
+                stallRestartAttempts: AccelerometerReader.maxStallRestartAttempts
             ),
             .markUnavailable
         )
@@ -401,7 +427,8 @@ final class V220Tests: XCTestCase {
 
     func testKeystrokeMonitorTapEnablePolicyAndEventTimestampResolution() {
         XCTAssertTrue(KeystrokeMonitor.shouldTapBeEnabled(for: .active))
-        XCTAssertTrue(KeystrokeMonitor.shouldTapBeEnabled(for: .pausedSecureInput))
+        // Secure input disables the tap: password-field keycodes are not received.
+        XCTAssertFalse(KeystrokeMonitor.shouldTapBeEnabled(for: .pausedSecureInput))
         XCTAssertFalse(KeystrokeMonitor.shouldTapBeEnabled(for: .disabled))
         XCTAssertFalse(KeystrokeMonitor.shouldTapBeEnabled(for: .pausedMicActive))
         XCTAssertFalse(KeystrokeMonitor.shouldTapBeEnabled(for: .pausedExcludedApp(appName: "Zoom")))
@@ -413,6 +440,124 @@ final class V220Tests: XCTestCase {
         // Skewed clock epoch falls back safely to monotonic systemUptime
         let skewedNs = UInt64((4800.0 * 1_000_000_000.0).rounded())
         XCTAssertEqual(KeystrokeMonitor.resolveEventTimestamp(cgTimestampNs: skewedNs, fallbackNow: now), now)
+    }
+
+    func testDeferredClassificationDelayAndPeakWindow() {
+        // Window spans 12ms before to 5ms after the key-down.
+        let window = AccelerometerReader.peakImpactWindow(near: 100.0)
+        XCTAssertEqual(window.lowerBound, 99.988, accuracy: 1e-9)
+        XCTAssertEqual(window.upperBound, 100.005, accuracy: 1e-9)
+
+        // Fresh event waits the full ~10ms so lookahead samples exist.
+        XCTAssertEqual(
+            AccelerometerReader.classificationDelay(eventTimestamp: 100.0, now: 100.0),
+            AccelerometerReader.classificationDelaySeconds,
+            accuracy: 1e-9
+        )
+        // Half-elapsed event waits only the remainder.
+        XCTAssertEqual(
+            AccelerometerReader.classificationDelay(eventTimestamp: 100.0, now: 100.006),
+            0.004,
+            accuracy: 1e-9
+        )
+        // Already-old event (callback lag) classifies immediately.
+        XCTAssertEqual(
+            AccelerometerReader.classificationDelay(eventTimestamp: 100.0, now: 100.050),
+            0.0,
+            accuracy: 1e-9
+        )
+    }
+
+    func testResolveMonitorStatusPermissionHonesty() {
+        // Both granted, tap failed, no fallback -> error, not permissionRequired.
+        XCTAssertEqual(
+            KeystrokeMonitor.resolveMonitorStatus(
+                isEnabled: true, hasTap: false, hasFallback: false,
+                accessibility: true, inputMonitoring: true,
+                micActive: false, secureInput: false,
+                excludedAppName: nil, tapErrorMessage: nil
+            ),
+            .error("Keyboard listener couldn't start. Try restarting Klickr.")
+        )
+        // Both granted, tap failed, fallback listening -> active.
+        XCTAssertEqual(
+            KeystrokeMonitor.resolveMonitorStatus(
+                isEnabled: true, hasTap: false, hasFallback: true,
+                accessibility: true, inputMonitoring: true,
+                micActive: false, secureInput: false,
+                excludedAppName: nil, tapErrorMessage: nil
+            ),
+            .active
+        )
+        // Missing permission still reports permissionRequired.
+        XCTAssertEqual(
+            KeystrokeMonitor.resolveMonitorStatus(
+                isEnabled: true, hasTap: false, hasFallback: true,
+                accessibility: true, inputMonitoring: false,
+                micActive: false, secureInput: false,
+                excludedAppName: nil, tapErrorMessage: nil
+            ),
+            .permissionRequired(accessibility: true, inputMonitoring: false)
+        )
+        // Paused states still win over active when listening.
+        XCTAssertEqual(
+            KeystrokeMonitor.resolveMonitorStatus(
+                isEnabled: true, hasTap: true, hasFallback: false,
+                accessibility: true, inputMonitoring: true,
+                micActive: false, secureInput: true,
+                excludedAppName: nil, tapErrorMessage: nil
+            ),
+            .pausedSecureInput
+        )
+        // Tap thread still starting with both granted -> active, not a flash of error.
+        XCTAssertEqual(
+            KeystrokeMonitor.resolveMonitorStatus(
+                isEnabled: true, hasTap: false, hasFallback: false,
+                accessibility: true, inputMonitoring: true,
+                micActive: false, secureInput: false,
+                excludedAppName: nil, tapErrorMessage: nil,
+                isTapStarting: true
+            ),
+            .active
+        )
+        XCTAssertEqual(
+            KeystrokeMonitor.resolveMonitorStatus(
+                isEnabled: false, hasTap: true, hasFallback: false,
+                accessibility: true, inputMonitoring: true,
+                micActive: false, secureInput: false,
+                excludedAppName: nil, tapErrorMessage: nil
+            ),
+            .disabled
+        )
+    }
+
+    func testQueuedPlaybackStaleAndMuteGuard() {
+        XCTAssertTrue(SoundEngine.shouldPlayQueuedSound(
+            enqueuedAt: 100.0, now: 100.010, isEnabled: true, bypassEnabled: false
+        ))
+        // Backlog older than the 80ms cap is dropped.
+        XCTAssertFalse(SoundEngine.shouldPlayQueuedSound(
+            enqueuedAt: 100.0, now: 100.100, isEnabled: true, bypassEnabled: false
+        ))
+        // Muted while queued is dropped; test-sound bypass still plays fresh.
+        XCTAssertFalse(SoundEngine.shouldPlayQueuedSound(
+            enqueuedAt: 100.0, now: 100.010, isEnabled: false, bypassEnabled: false
+        ))
+        XCTAssertTrue(SoundEngine.shouldPlayQueuedSound(
+            enqueuedAt: 100.0, now: 100.010, isEnabled: false, bypassEnabled: true
+        ))
+    }
+
+    func testPartialPackWarningNamesFailedFiles() {
+        XCTAssertNil(SoundEngine.partialPackWarning(packName: "Pack", failedFileNames: []))
+        let warning = SoundEngine.partialPackWarning(
+            packName: "Pack",
+            failedFileNames: ["a.wav", "b.wav", "c.wav", "d.wav"]
+        )
+        XCTAssertEqual(
+            warning,
+            "Sound pack 'Pack' loaded with 4 unreadable file(s): a.wav, b.wav, c.wav (+1 more)."
+        )
     }
 
     // MARK: - Helpers

@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -38,7 +38,10 @@ enum TaskbarEdge {
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 fn monotonic_ms() -> u64 {
@@ -108,8 +111,7 @@ pub fn show_popover(hwnd: isize, tray_hwnd: usize, logical_w: f32, logical_h: f3
     let h = scale_px(logical_h, dpi);
     let gap = scale_px(8.0, dpi);
     let margin = scale_px(8.0, dpi);
-    let (x, y) =
-        compute_popover_position(work, monitor, anchor_rect, cursor, w, h, gap, margin);
+    let (x, y) = compute_popover_position(work, monitor, anchor_rect, cursor, w, h, gap, margin);
 
     // SAFETY: `raw_hwnd` is the active `eframe` popover HWND and `(x, y, w, h)` are clamped to monitor work area.
     unsafe {
@@ -136,8 +138,7 @@ pub fn prepare_show_async(hwnd: isize, tray_hwnd: usize, logical_w: f32, logical
     let h = scale_px(logical_h, dpi);
     let gap = scale_px(8.0, dpi);
     let margin = scale_px(8.0, dpi);
-    let (x, y) =
-        compute_popover_position(work, monitor, anchor_rect, cursor, w, h, gap, margin);
+    let (x, y) = compute_popover_position(work, monitor, anchor_rect, cursor, w, h, gap, margin);
 
     // SAFETY: `SWP_ASYNCWINDOWPOS` posts the resize/move safely across threads without blocking the tray loop.
     unsafe {
@@ -430,16 +431,8 @@ mod tests {
             right: 44,
             bottom: 1004,
         };
-        let (x_left, y_left) = compute_popover_position(
-            work_left,
-            mon,
-            Some(anchor_left),
-            cursor,
-            368,
-            616,
-            8,
-            8,
-        );
+        let (x_left, y_left) =
+            compute_popover_position(work_left, mon, Some(anchor_left), cursor, 368, 616, 8, 8);
         assert_eq!(x_left, 64 + 8);
         assert!(y_left >= 8 && y_left + 616 <= 1080 - 8);
 
@@ -456,16 +449,8 @@ mod tests {
             right: 1900,
             bottom: 1004,
         };
-        let (x_right, y_right) = compute_popover_position(
-            work_right,
-            mon,
-            Some(anchor_right),
-            cursor,
-            368,
-            616,
-            8,
-            8,
-        );
+        let (x_right, y_right) =
+            compute_popover_position(work_right, mon, Some(anchor_right), cursor, 368, 616, 8, 8);
         assert_eq!(x_right, 1856 - 368 - 8);
         assert!(y_right >= 8 && y_right + 616 <= 1080 - 8);
     }

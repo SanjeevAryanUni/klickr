@@ -21,7 +21,10 @@ pub fn register_mute_hotkey(hwnd: HWND) -> Result<(), String> {
         if code == ERROR_HOTKEY_ALREADY_REGISTERED {
             Err("Ctrl+Shift+M is already registered by another application".to_string())
         } else {
-            Err(format!("Failed to register Ctrl+Shift+M (Win32 error {})", code))
+            Err(format!(
+                "Failed to register Ctrl+Shift+M (Win32 error {})",
+                code
+            ))
         }
     }
 }

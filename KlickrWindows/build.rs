@@ -33,6 +33,21 @@ fn main() {
 </assembly>
 "#,
         );
-        res.compile().expect("failed to compile Windows resources");
+        // On a Windows host a resource failure is fatal (icon/manifest are
+        // part of the shipped binary). Cross-checking from Linux/macOS has
+        // no rc.exe/windres, so warn instead of panicking — that keeps
+        // `cargo check --target x86_64-pc-windows-gnu` usable in CI.
+        let host_is_windows = std::env::var("HOST")
+            .map(|host| host.contains("windows"))
+            .unwrap_or(false);
+        match res.compile() {
+            Ok(()) => {}
+            Err(err) if host_is_windows => {
+                panic!("failed to compile Windows resources: {err}");
+            }
+            Err(err) => {
+                println!("cargo:warning=skipping Windows resources on non-Windows host: {err}");
+            }
+        }
     }
 }

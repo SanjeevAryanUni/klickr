@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
@@ -17,14 +17,26 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use klickr::config::AppConfig;
-use klickr::keygroup::{KeyEventDecision, KeyPhase, KeyStateTracker};
+use klickr::keygroup::{KeyEventDecision, KeyGroup, KeyPhase, KeyStateTracker};
 use klickr::velocity::{VelocityClassifier, VelocityResult, VelocityTier};
 
 use crate::apps::query_process_basename;
 use crate::state::{AppState, AppStatus};
 
-static HOOK_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
-static TRACKER_STATE: OnceLock<Mutex<HookTrackerState>> = OnceLock::new();
+/// Replaceable (not `OnceLock`) so restarting the hook with a new `AppState`
+/// actually takes effect instead of silently keeping the first instance
+/// forever. Callbacks clone the `Arc` under a brief read lock, then work
+/// lock-free on the snapshot.
+static HOOK_STATE: RwLock<Option<Arc<AppState>>> = RwLock::new(None);
+static TRACKER_STATE: RwLock<Option<Arc<Mutex<HookTrackerState>>>> = RwLock::new(None);
+
+fn hook_state() -> Option<Arc<AppState>> {
+    HOOK_STATE.read().ok().and_then(|g| g.clone())
+}
+
+fn tracker_state() -> Option<Arc<Mutex<HookTrackerState>>> {
+    TRACKER_STATE.read().ok().and_then(|g| g.clone())
+}
 
 struct HookTrackerState {
     tracker: KeyStateTracker,
@@ -52,6 +64,8 @@ impl HookTrackerState {
 /// asynchronous `EVENT_SYSTEM_FOREGROUND` watcher thread so `WH_KEYBOARD_LL` never blocks on
 /// `OpenProcess`/`QueryFullProcessImageNameW`. Always calls `CallNextHookEx` and never logs text.
 pub struct KeyboardHook {
+    state: Arc<AppState>,
+    tracker: Arc<Mutex<HookTrackerState>>,
     hook_thread_id: Arc<AtomicU32>,
     fg_thread_id: Arc<AtomicU32>,
     hook_handle: Option<JoinHandle<()>>,
@@ -60,8 +74,15 @@ pub struct KeyboardHook {
 
 impl KeyboardHook {
     pub fn start(state: Arc<AppState>) -> Self {
-        let _ = HOOK_STATE.set(Arc::clone(&state));
-        let _ = TRACKER_STATE.set(Mutex::new(HookTrackerState::new()));
+        // A fresh tracker per start: held keys/EWMA from a previous hook
+        // instance must never leak into the new one.
+        let tracker = Arc::new(Mutex::new(HookTrackerState::new()));
+        if let Ok(mut guard) = HOOK_STATE.write() {
+            *guard = Some(Arc::clone(&state));
+        }
+        if let Ok(mut guard) = TRACKER_STATE.write() {
+            *guard = Some(Arc::clone(&tracker));
+        }
 
         let fg_thread_id = Arc::new(AtomicU32::new(0));
         let fg_tid_clone = Arc::clone(&fg_thread_id);
@@ -124,7 +145,7 @@ impl KeyboardHook {
                 let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0);
                 if hook.is_null() {
                     let err = GetLastError();
-                    if let Some(st) = HOOK_STATE.get() {
+                    if let Some(st) = hook_state() {
                         st.set_hook_error(Some(format!(
                             "Global keyboard hook failed (Win32 error {})",
                             err
@@ -132,7 +153,7 @@ impl KeyboardHook {
                     }
                     return;
                 }
-                if let Some(st) = HOOK_STATE.get() {
+                if let Some(st) = hook_state() {
                     st.set_hook_error(None);
                 }
 
@@ -148,6 +169,8 @@ impl KeyboardHook {
         let _ = hook_ready_rx.recv();
 
         Self {
+            state,
+            tracker,
             hook_thread_id,
             fg_thread_id,
             hook_handle,
@@ -174,6 +197,26 @@ impl KeyboardHook {
         if let Some(handle) = self.fg_handle.take() {
             let _ = handle.join();
         }
+        // Clear the globals only if they still point at *this* instance, so
+        // stopping an old hook never unregisters a newer one.
+        if let Ok(mut guard) = HOOK_STATE.write() {
+            if guard
+                .as_ref()
+                .map(|current| Arc::ptr_eq(current, &self.state))
+                .unwrap_or(false)
+            {
+                *guard = None;
+            }
+        }
+        if let Ok(mut guard) = TRACKER_STATE.write() {
+            if guard
+                .as_ref()
+                .map(|current| Arc::ptr_eq(current, &self.tracker))
+                .unwrap_or(false)
+            {
+                *guard = None;
+            }
+        }
     }
 }
 
@@ -185,7 +228,7 @@ impl Drop for KeyboardHook {
 
 /// Resets held-key tracker, active velocity map, and cadence EWMA.
 pub fn reset_tracker() {
-    if let Some(lock) = TRACKER_STATE.get() {
+    if let Some(lock) = tracker_state() {
         if let Ok(mut guard) = lock.lock() {
             guard.reset();
         }
@@ -224,7 +267,7 @@ unsafe extern "system" fn win_event_proc(
 }
 
 fn handle_key_event(vk_code: u16, is_down: bool) {
-    let Some(state) = HOOK_STATE.get() else {
+    let Some(state) = hook_state() else {
         return;
     };
 
@@ -235,7 +278,8 @@ fn handle_key_event(vk_code: u16, is_down: bool) {
         return;
     }
 
-    let cfg = state.config_snapshot();
+    // Arc snapshot: no AppConfig/String/Vec clone on the hook callback.
+    let cfg = state.config_snapshot_arc();
     if !cfg.is_enabled {
         reset_tracker();
         return;
@@ -246,7 +290,7 @@ fn handle_key_event(vk_code: u16, is_down: bool) {
         state.recompute_status();
     }
 
-    let Some(lock) = TRACKER_STATE.get() else {
+    let Some(lock) = tracker_state() else {
         return;
     };
     let now_sec = state.uptime_seconds();
@@ -274,8 +318,10 @@ fn handle_key_event(vk_code: u16, is_down: bool) {
     state.request_repaint_if_visible();
 }
 
-/// Classifies velocity strictly on `KeyPhase::Press` and reuses the remembered velocity
-/// for `KeyPhase::Release` so key-up timing never distorts cadence EWMA.
+/// Classifies velocity strictly on non-repeat, non-modifier `KeyPhase::Press`
+/// events (matching the Linux `classify_key_decision` semantics) and reuses the
+/// remembered velocity for repeats and `KeyPhase::Release`, so key-up, modifier,
+/// and auto-repeat timing never distorts cadence EWMA.
 fn classify_key_decision(
     state: &mut HookTrackerState,
     vk_code: u16,
@@ -298,13 +344,35 @@ fn classify_key_decision(
             if !decision.should_play {
                 return None;
             }
-            let vel = state.classifier.classify(
-                now_sec,
-                decision.group,
-                cfg.velocity_mode,
-                cfg.sensitivity,
-            );
-            state.active_velocities.insert(vk_code, vel);
+            let vel = if decision.is_repeat {
+                state
+                    .active_velocities
+                    .get(&vk_code)
+                    .copied()
+                    .unwrap_or(VelocityResult {
+                        tier: VelocityTier::Medium,
+                        volume_multiplier: 0.72,
+                    })
+            } else if decision.group == KeyGroup::Modifier {
+                // Fresh classifier: modifier presses get a neutral velocity
+                // without feeding the typing-cadence EWMA.
+                VelocityClassifier::default().classify(
+                    now_sec,
+                    decision.group,
+                    cfg.velocity_mode,
+                    cfg.sensitivity,
+                )
+            } else {
+                state.classifier.classify(
+                    now_sec,
+                    decision.group,
+                    cfg.velocity_mode,
+                    cfg.sensitivity,
+                )
+            };
+            if !decision.is_repeat {
+                state.active_velocities.insert(vk_code, vel);
+            }
             Some((decision, vel))
         }
         KeyPhase::Release => {
@@ -341,7 +409,7 @@ fn handle_foreground_exe_update(
 }
 
 fn update_foreground_exe_from_hwnd(hwnd: HWND) {
-    let Some(state) = HOOK_STATE.get() else {
+    let Some(state) = hook_state() else {
         return;
     };
     if hwnd.is_null() {
@@ -361,7 +429,8 @@ fn update_foreground_exe_from_hwnd(hwnd: HWND) {
 
     let exe_name = query_process_basename(pid).unwrap_or_default();
     // Clear held keys on Win+L lock screen transition so unlock never fires stale releases.
-    handle_foreground_exe_update(&exe_name, TRACKER_STATE.get());
+    let tracker = tracker_state();
+    handle_foreground_exe_update(&exe_name, tracker.as_deref());
     state.set_fg_exe_name(exe_name);
 }
 
@@ -382,9 +451,8 @@ mod tests {
         let ewma_after_press1 = tracker_state.classifier.ewma_interval();
 
         // Release 45ms later must NOT change EWMA and must reuse press1 velocity.
-        let (rel1, rel_vel1) =
-            classify_key_decision(&mut tracker_state, vk::A, false, 1.045, &cfg)
-                .expect("release should play");
+        let (rel1, rel_vel1) = classify_key_decision(&mut tracker_state, vk::A, false, 1.045, &cfg)
+            .expect("release should play");
         assert_eq!(rel1.phase, KeyPhase::Release);
         assert_eq!(rel_vel1, vel1);
         assert!(
@@ -416,6 +484,42 @@ mod tests {
         assert!(tracker_state.active_velocities.contains_key(&vk::D));
         assert!(classify_key_decision(&mut tracker_state, vk::D, false, 2.08, &cfg).is_none());
         assert!(!tracker_state.active_velocities.contains_key(&vk::D));
+    }
+
+    #[test]
+    fn modifier_and_repeat_presses_do_not_mutate_cadence_ewma() {
+        let mut tracker_state = HookTrackerState::new();
+        let cfg = AppConfig {
+            play_modifier_keys: true,
+            play_key_repeat: true,
+            ..AppConfig::default()
+        };
+
+        let (_, press_a) =
+            classify_key_decision(&mut tracker_state, vk::A, true, 1.0, &cfg).expect("press A");
+        let _ =
+            classify_key_decision(&mut tracker_state, vk::S, true, 1.12, &cfg).expect("press S");
+        let ewma_before = tracker_state.classifier.ewma_interval();
+
+        // Auto-repeat of a held key reuses its press velocity, EWMA untouched.
+        let (repeat, repeat_vel) =
+            classify_key_decision(&mut tracker_state, vk::A, true, 1.60, &cfg)
+                .expect("repeat A when enabled");
+        assert!(repeat.is_repeat);
+        assert_eq!(repeat_vel, press_a);
+        assert!((tracker_state.classifier.ewma_interval() - ewma_before).abs() < 1e-12);
+
+        // Modifier press/release likewise never feeds the cadence EWMA.
+        let (mod_press, mod_vel) =
+            classify_key_decision(&mut tracker_state, vk::LSHIFT, true, 2.0, &cfg)
+                .expect("modifier press");
+        assert_eq!(mod_press.group, KeyGroup::Modifier);
+        assert!((tracker_state.classifier.ewma_interval() - ewma_before).abs() < 1e-12);
+        let (_, mod_rel_vel) =
+            classify_key_decision(&mut tracker_state, vk::LSHIFT, false, 2.25, &cfg)
+                .expect("modifier release");
+        assert_eq!(mod_rel_vel, mod_vel);
+        assert!((tracker_state.classifier.ewma_interval() - ewma_before).abs() < 1e-12);
     }
 
     #[test]

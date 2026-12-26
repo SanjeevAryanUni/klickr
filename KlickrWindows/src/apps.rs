@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -30,7 +30,10 @@ pub fn running_apps() -> Vec<RunningApp> {
 
     unsafe {
         // SAFETY: `enum_window_proc` reads `ctx` synchronously on this thread for the duration of `EnumWindows`.
-        EnumWindows(Some(enum_window_proc), &mut ctx as *mut EnumContext as LPARAM);
+        EnumWindows(
+            Some(enum_window_proc),
+            &mut ctx as *mut EnumContext as LPARAM,
+        );
     }
 
     ctx.apps.sort_by(|a, b| {

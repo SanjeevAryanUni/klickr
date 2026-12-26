@@ -6,7 +6,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PACKAGE_DIR="$ROOT_DIR/Klickr"
 BUILD_DIR="$PACKAGE_DIR/.build/release"
 APP_DIR="$ROOT_DIR/Klickr.app"
-APP_VERSION="${APP_VERSION:-2.2.0}"
+APP_VERSION="${APP_VERSION:-2.3.0}"
 APP_BUILD="${APP_BUILD:-4}"
 UNIVERSAL="${UNIVERSAL:-0}"
 INSTALL=false
@@ -23,7 +23,7 @@ Options:
   -h, --help    Show this help message.
 
 Environment:
-  APP_VERSION   CFBundleShortVersionString (default: 2.2.0).
+  APP_VERSION   CFBundleShortVersionString (default: 2.3.0).
   APP_BUILD     CFBundleVersion (default: 4).
   UNIVERSAL     Set to 1 to build a Universal Binary (arm64 + x86_64).
   SIGN_IDENTITY Override code-signing identity (hash, name, or "-" for ad-hoc).

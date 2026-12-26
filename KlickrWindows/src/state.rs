@@ -53,9 +53,24 @@ pub enum UiCommand {
     Quit,
 }
 
+/// Coalesces rapid config saves (UI slider ticks) so dragging a slider does
+/// not fsync `config.json` on every frame. Important changes (mute, pack,
+/// exclusions, hotkey) always save immediately; the rest save at most once
+/// per `SAVE_DEBOUNCE`, with a deferred flush guaranteeing the final value
+/// reaches disk even if no further update arrives.
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct SaveDebounce {
+    last_save: Option<Instant>,
+    pending: Option<AppConfig>,
+}
+
 pub struct AppState {
     pub mixer: Arc<Mixer>,
-    config: RwLock<AppConfig>,
+    /// Published as an `Arc` snapshot so the keyboard-hook callback clones a
+    /// pointer instead of the whole config (String + Vec) per keystroke.
+    config: RwLock<Arc<AppConfig>>,
     config_path: PathBuf,
     packs: RwLock<Vec<SoundPack>>,
     status: AtomicU8,
@@ -69,7 +84,8 @@ pub struct AppState {
     audio_error: RwLock<Option<String>>,
     hook_error: RwLock<Option<String>>,
     hotkey_error: RwLock<Option<String>>,
-    save_error: RwLock<Option<String>>,
+    save_error: Arc<RwLock<Option<String>>>,
+    save_debounce: Arc<Mutex<SaveDebounce>>,
     load_generation: AtomicU64,
     preview_generation: AtomicU64,
     tray_hwnd: AtomicUsize,
@@ -95,7 +111,7 @@ impl AppState {
 
         Self {
             mixer,
-            config: RwLock::new(clean),
+            config: RwLock::new(Arc::new(clean)),
             config_path,
             packs: RwLock::new(packs),
             status: AtomicU8::new(initial_status as u8),
@@ -109,7 +125,8 @@ impl AppState {
             audio_error: RwLock::new(None),
             hook_error: RwLock::new(None),
             hotkey_error: RwLock::new(None),
-            save_error: RwLock::new(None),
+            save_error: Arc::new(RwLock::new(None)),
+            save_debounce: Arc::new(Mutex::new(SaveDebounce::default())),
             load_generation: AtomicU64::new(0),
             preview_generation: AtomicU64::new(0),
             tray_hwnd: AtomicUsize::new(0),
@@ -126,25 +143,114 @@ impl AppState {
     }
 
     pub fn config_snapshot(&self) -> AppConfig {
+        (*self.config_snapshot_arc()).clone()
+    }
+
+    /// Cheap `Arc` clone of the current config for hot paths (hook callback).
+    pub fn config_snapshot_arc(&self) -> Arc<AppConfig> {
         self.config
             .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(AppConfig::default()))
     }
 
     pub fn update_config(&self, next: AppConfig) {
         let clean = next.sanitized();
+        let prev = self.config_snapshot_arc();
+        // Changes a user would notice losing in a crash save immediately;
+        // continuous controls (volume/tone/sensitivity sliders) coalesce.
+        let important = prev.is_enabled != clean.is_enabled
+            || prev.selected_pack_id != clean.selected_pack_id
+            || prev.excluded_exes != clean.excluded_exes
+            || prev.hotkey_enabled != clean.hotkey_enabled
+            || prev.has_shown_welcome != clean.has_shown_welcome;
         self.mixer.set_tone_balance(clean.tone_balance);
         self.mixer.set_reverb_mix(clean.reverb_mix);
         if let Ok(mut guard) = self.config.write() {
-            *guard = clean.clone();
+            *guard = Arc::new(clean.clone());
         }
-        match clean.save_to_path(&self.config_path) {
-            Ok(()) => self.set_save_error(None),
-            Err(err) => self.set_save_error(Some(err.to_string())),
-        }
+        self.persist_config(clean, important);
         self.recompute_status();
         tray::notify_status_changed(self);
+    }
+
+    fn persist_config(&self, clean: AppConfig, important: bool) {
+        enum Action {
+            SaveNow,
+            Coalesced { spawn_flush: bool },
+        }
+        let action = {
+            let Ok(mut debounce) = self.save_debounce.lock() else {
+                // Poisoned lock: fall back to saving right now.
+                Self::save_config_now(&self.config_path, &clean, &self.save_error);
+                return;
+            };
+            let due = important
+                || debounce
+                    .last_save
+                    .map(|t| t.elapsed() >= SAVE_DEBOUNCE)
+                    .unwrap_or(true);
+            if due {
+                debounce.pending = None;
+                debounce.last_save = Some(Instant::now());
+                Action::SaveNow
+            } else {
+                let first_pending = debounce.pending.is_none();
+                debounce.pending = Some(clean.clone());
+                Action::Coalesced {
+                    spawn_flush: first_pending,
+                }
+            }
+        };
+        match action {
+            Action::SaveNow => {
+                Self::save_config_now(&self.config_path, &clean, &self.save_error);
+            }
+            Action::Coalesced { spawn_flush: true } => {
+                let debounce = Arc::clone(&self.save_debounce);
+                let path = self.config_path.clone();
+                let save_error = Arc::clone(&self.save_error);
+                std::thread::spawn(move || {
+                    std::thread::sleep(SAVE_DEBOUNCE + Duration::from_millis(50));
+                    let pending = debounce.lock().ok().and_then(|mut d| {
+                        let pending = d.pending.take();
+                        if pending.is_some() {
+                            d.last_save = Some(Instant::now());
+                        }
+                        pending
+                    });
+                    if let Some(cfg) = pending {
+                        Self::save_config_now(&path, &cfg, &save_error);
+                    }
+                });
+            }
+            // A flush thread from the first coalesced update is already
+            // sleeping and will pick up this latest pending value.
+            Action::Coalesced { spawn_flush: false } => {}
+        }
+    }
+
+    fn save_config_now(
+        path: &std::path::Path,
+        cfg: &AppConfig,
+        save_error: &Arc<RwLock<Option<String>>>,
+    ) {
+        let result = cfg.save_to_path(path);
+        if let Ok(mut guard) = save_error.write() {
+            *guard = result.err().map(|e| e.to_string());
+        }
+    }
+
+    /// Synchronously writes any debounced config still waiting (quit/drop).
+    pub fn flush_config_save(&self) {
+        let pending = self
+            .save_debounce
+            .lock()
+            .ok()
+            .and_then(|mut d| d.pending.take());
+        if let Some(cfg) = pending {
+            Self::save_config_now(&self.config_path, &cfg, &self.save_error);
+        }
     }
 
     pub fn packs_snapshot(&self) -> Vec<SoundPack> {
@@ -342,19 +448,6 @@ impl AppState {
         self.save_error.read().map(|g| g.clone()).unwrap_or(None)
     }
 
-    pub fn set_save_error(&self, err: Option<String>) {
-        let mut changed = false;
-        if let Ok(mut guard) = self.save_error.write() {
-            if *guard != err {
-                *guard = err;
-                changed = true;
-            }
-        }
-        if changed {
-            self.request_repaint_if_visible();
-        }
-    }
-
     pub fn is_mic_active(&self) -> bool {
         self.mic_active.load(Ordering::Acquire)
     }
@@ -415,13 +508,9 @@ impl AppState {
     }
 
     fn refresh_hook_cache_flags(&self) {
-        let (paused, excluded) = if let Ok(cfg) = self.config.read() {
-            let paused = !cfg.is_enabled || (cfg.auto_mute_on_mic && self.is_mic_active());
-            let excluded = self.is_foreground_excluded(&cfg);
-            (paused, excluded)
-        } else {
-            (false, false)
-        };
+        let cfg = self.config_snapshot_arc();
+        let paused = !cfg.is_enabled || (cfg.auto_mute_on_mic && self.is_mic_active());
+        let excluded = self.is_foreground_excluded(&cfg);
         self.hook_paused.store(paused, Ordering::Release);
         self.fg_excluded.store(excluded, Ordering::Release);
     }
@@ -551,6 +640,13 @@ impl AppState {
     }
 }
 
+impl Drop for AppState {
+    fn drop(&mut self) {
+        // Never lose the final slider position to the save debounce.
+        self.flush_config_save();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,6 +750,43 @@ mod tests {
         state.update_config(muted);
         assert!(state.is_hook_paused());
         assert!(state.is_fg_excluded_cached());
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn slider_saves_debounce_but_important_changes_and_flush_persist() {
+        let path = temp_cfg_path("debounce");
+        let state = AppState::new(AppConfig::default(), Vec::new(), path.clone());
+
+        // First update saves immediately (no prior save timestamp).
+        let mut cfg = state.config_snapshot();
+        cfg.volume = 0.30;
+        state.update_config(cfg);
+        assert!((AppConfig::load_from_path(&path).volume - 0.30).abs() < 1e-9);
+
+        // A rapid follow-up (slider tick) is coalesced, not yet on disk...
+        let mut cfg = state.config_snapshot();
+        cfg.volume = 0.31;
+        state.update_config(cfg);
+        assert!((AppConfig::load_from_path(&path).volume - 0.30).abs() < 1e-9);
+
+        // ...until flushed.
+        state.flush_config_save();
+        assert!((AppConfig::load_from_path(&path).volume - 0.31).abs() < 1e-9);
+
+        // Important changes (mute) bypass the debounce window.
+        let mut cfg = state.config_snapshot();
+        cfg.volume = 0.32;
+        state.update_config(cfg);
+        let mut cfg = state.config_snapshot();
+        cfg.is_enabled = false;
+        state.update_config(cfg);
+        let on_disk = AppConfig::load_from_path(&path);
+        assert!(!on_disk.is_enabled);
+        assert!((on_disk.volume - 0.32).abs() < 1e-9);
 
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);

@@ -268,7 +268,8 @@ mod tests {
     #[test]
     fn boot_gap_first_press_starts_at_baseline_and_fast_burst_climbs() {
         let mut clf = VelocityClassifier::new(1);
-        let first = clf.classify_with_jitter(99_999.0, KeyGroup::Alpha, VelocityMode::Cadence, 1.0, 0.0);
+        let first =
+            clf.classify_with_jitter(99_999.0, KeyGroup::Alpha, VelocityMode::Cadence, 1.0, 0.0);
         assert!((clf.ewma_interval() - 0.18).abs() < 1e-6);
         assert_eq!(first.tier, VelocityTier::Medium);
 
@@ -283,7 +284,8 @@ mod tests {
         assert!(last.volume_multiplier > first.volume_multiplier);
 
         // Long pause gently resets EWMA to 0.20 instead of sticking fast.
-        let after_pause = clf.classify_with_jitter(t + 10.0, KeyGroup::Alpha, VelocityMode::Cadence, 1.0, 0.0);
+        let after_pause =
+            clf.classify_with_jitter(t + 10.0, KeyGroup::Alpha, VelocityMode::Cadence, 1.0, 0.0);
         assert!((clf.ewma_interval() - 0.20).abs() < 1e-6);
         assert_eq!(after_pause.tier, VelocityTier::Medium);
     }
@@ -293,21 +295,28 @@ mod tests {
         let mut space_clf = VelocityClassifier::new(1);
         let mut mod_clf = VelocityClassifier::new(1);
 
-        let space = space_clf.classify_with_jitter(1.0, KeyGroup::Space, VelocityMode::Cadence, 1.0, 0.0);
-        let modifier = mod_clf.classify_with_jitter(1.0, KeyGroup::Modifier, VelocityMode::Cadence, 1.0, 0.0);
+        let space =
+            space_clf.classify_with_jitter(1.0, KeyGroup::Space, VelocityMode::Cadence, 1.0, 0.0);
+        let modifier =
+            mod_clf.classify_with_jitter(1.0, KeyGroup::Modifier, VelocityMode::Cadence, 1.0, 0.0);
         assert!(space.volume_multiplier > modifier.volume_multiplier);
 
         let mut low_sens = VelocityClassifier::new(1);
         let mut high_sens = VelocityClassifier::new(1);
-        let low = low_sens.classify_with_jitter(1.0, KeyGroup::Alpha, VelocityMode::Cadence, 0.1, 0.0);
-        let high = high_sens.classify_with_jitter(1.0, KeyGroup::Alpha, VelocityMode::Cadence, 9.0, 0.0);
+        let low =
+            low_sens.classify_with_jitter(1.0, KeyGroup::Alpha, VelocityMode::Cadence, 0.1, 0.0);
+        let high =
+            high_sens.classify_with_jitter(1.0, KeyGroup::Alpha, VelocityMode::Cadence, 9.0, 0.0);
         assert!(high.volume_multiplier > low.volume_multiplier);
     }
 
     #[test]
     fn compute_gain_allows_true_zero_mute() {
         assert_eq!(compute_gain(0.0, VelocityTier::Slam, 1.05, 1.0, false), 0.0);
-        assert_eq!(compute_gain(0.0005, VelocityTier::Slam, 1.05, 1.0, false), 0.0);
+        assert_eq!(
+            compute_gain(0.0005, VelocityTier::Slam, 1.05, 1.0, false),
+            0.0
+        );
         assert_eq!(compute_gain(0.8, VelocityTier::Medium, 0.8, 0.0, true), 0.0);
         assert!(compute_gain(0.05, VelocityTier::Soft, 0.42, 1.0, false) < 0.05);
         assert!(compute_gain(1.0, VelocityTier::Slam, 1.05, 1.0, false) > 0.99);
