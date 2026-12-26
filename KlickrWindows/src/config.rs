@@ -232,7 +232,7 @@ pub fn app_data_dir() -> PathBuf {
     }
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 fn resolve_non_windows_app_data_dir(
     xdg_config_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
