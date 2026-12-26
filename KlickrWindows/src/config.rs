@@ -455,6 +455,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_windows_app_data_respects_xdg_config_home() {
         assert_eq!(
