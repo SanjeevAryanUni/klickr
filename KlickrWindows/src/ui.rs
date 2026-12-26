@@ -221,7 +221,7 @@ impl Theme {
         visuals.override_text_color = Some(self.text_primary);
         visuals.panel_fill = self.bg_base;
         visuals.window_fill = self.bg_card;
-        visuals.window_stroke = Stroke::new(1.0, self.border_strong);
+        visuals.window_stroke = Stroke::new(1.0_f32, self.border_strong);
         visuals.window_corner_radius = CornerRadius::same(12);
         visuals.window_shadow = Shadow {
             offset: [0, 8],
@@ -238,38 +238,38 @@ impl Theme {
         visuals.extreme_bg_color = self.bg_input;
         visuals.faint_bg_color = self.bg_elevated;
         visuals.selection.bg_fill = self.blue;
-        visuals.selection.stroke = Stroke::new(1.0, self.blue);
+        visuals.selection.stroke = Stroke::new(1.0_f32, self.blue);
         visuals.hyperlink_color = self.blue;
         visuals.slider_trailing_fill = true;
 
         visuals.widgets.noninteractive.bg_fill = self.bg_card;
         visuals.widgets.noninteractive.weak_bg_fill = self.bg_elevated;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text_secondary);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.border);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text_secondary);
         visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
         visuals.widgets.inactive.bg_fill = self.bg_elevated;
         visuals.widgets.inactive.weak_bg_fill = self.bg_elevated;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text_primary);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.border);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
         visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
         visuals.widgets.hovered.bg_fill = self.bg_hover;
         visuals.widgets.hovered.weak_bg_fill = self.bg_hover;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border_strong);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.text_primary);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, self.border_strong);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
         visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
         visuals.widgets.active.bg_fill = with_alpha(self.blue, 45);
         visuals.widgets.active.weak_bg_fill = with_alpha(self.blue, 45);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.blue);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.text_primary);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, self.blue);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
         visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
         visuals.widgets.open.bg_fill = self.bg_hover;
         visuals.widgets.open.weak_bg_fill = self.bg_hover;
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0, self.blue);
-        visuals.widgets.open.fg_stroke = Stroke::new(1.0, self.text_primary);
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, self.blue);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
         visuals.widgets.open.corner_radius = CornerRadius::same(8);
 
         ctx.set_visuals(visuals);
@@ -551,7 +551,7 @@ impl KlickrApp {
                         .color(t.text_primary),
                 )
                 .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0, t.border))
+                .stroke(Stroke::new(1.0_f32, t.border))
                 .corner_radius(CornerRadius::same(7))
                 .min_size(Vec2::new(48.0, 24.0));
                 if ui
@@ -585,7 +585,7 @@ impl KlickrApp {
             ui.add_space(4.0);
             Frame::new()
                 .fill(with_alpha(t.blue, if t.is_dark { 24 } else { 18 }))
-                .stroke(Stroke::new(1.0, with_alpha(t.blue, 90)))
+                .stroke(Stroke::new(1.0_f32, with_alpha(t.blue, 90)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(9, 6))
                 .show(ui, |ui| {
@@ -612,7 +612,7 @@ impl KlickrApp {
         let total_w = ui.available_width();
         Frame::new()
             .fill(t.bg_elevated)
-            .stroke(Stroke::new(1.0, t.border))
+            .stroke(Stroke::new(1.0_f32, t.border))
             .corner_radius(CornerRadius::same(9))
             .inner_margin(Margin::same(3))
             .show(ui, |ui| {
@@ -641,7 +641,7 @@ impl KlickrApp {
                             ui.painter().rect_stroke(
                                 rect,
                                 CornerRadius::same(6),
-                                Stroke::new(1.0, t.border_strong),
+                                Stroke::new(1.0_f32, t.border_strong),
                                 StrokeKind::Inside,
                             );
                         }
@@ -649,7 +649,7 @@ impl KlickrApp {
                             ui.painter().rect_stroke(
                                 rect.expand(1.0),
                                 CornerRadius::same(7),
-                                Stroke::new(1.0, t.blue),
+                                Stroke::new(1.0_f32, t.blue),
                                 StrokeKind::Inside,
                             );
                         }
@@ -664,8 +664,9 @@ impl KlickrApp {
                                 t.text_secondary
                             },
                         );
+                        let has_focus = resp.has_focus();
                         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
-                            || (resp.has_focus()
+                            || (has_focus
                                 && ui.input(|i| {
                                     i.key_pressed(egui::Key::Enter)
                                         || i.key_pressed(egui::Key::Space)
@@ -757,7 +758,7 @@ impl KlickrApp {
 
         let frame_resp = Frame::new()
             .fill(with_alpha(dot_color, if t.is_dark { 22 } else { 18 }))
-            .stroke(Stroke::new(1.0, with_alpha(dot_color, if t.is_dark { 72 } else { 64 })))
+            .stroke(Stroke::new(1.0_f32, with_alpha(dot_color, if t.is_dark { 72 } else { 64 })))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
@@ -1011,7 +1012,7 @@ impl KlickrApp {
                                         .color(t.text_secondary),
                                 )
                                 .fill(t.bg_elevated)
-                                .stroke(Stroke::new(1.0, t.border))
+                                .stroke(Stroke::new(1.0_f32, t.border))
                                 .corner_radius(CornerRadius::same(5)),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
@@ -1038,7 +1039,6 @@ impl KlickrApp {
                 )
                 .on_hover_text("Double-click to reset to Neutral");
             if tone_resp.double_clicked() {
-                tone = 0.0;
                 cfg.tone_balance = 0.0;
                 *dirty = true;
             } else if tone_resp.changed() {
@@ -1141,7 +1141,7 @@ impl KlickrApp {
                             .color(t.blue),
                     )
                     .fill(with_alpha(t.blue, if t.is_dark { 24 } else { 18 }))
-                    .stroke(Stroke::new(1.0, with_alpha(t.blue, 95)))
+                    .stroke(Stroke::new(1.0_f32, with_alpha(t.blue, 95)))
                     .corner_radius(CornerRadius::same(7))
                     .min_size(Vec2::new(68.0, 22.0));
                     if ui
@@ -1160,7 +1160,7 @@ impl KlickrApp {
                 let accent = if fb.is_error { t.crimson } else { t.emerald };
                 Frame::new()
                     .fill(with_alpha(accent, 22))
-                    .stroke(Stroke::new(1.0, with_alpha(accent, 90)))
+                    .stroke(Stroke::new(1.0_f32, with_alpha(accent, 90)))
                     .corner_radius(CornerRadius::same(7))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
@@ -1217,7 +1217,7 @@ impl KlickrApp {
                         t.bg_elevated
                     })
                     .stroke(Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if active {
                             with_alpha(t.blue, 140)
                         } else {
@@ -1241,7 +1241,7 @@ impl KlickrApp {
             if filtered.is_empty() {
                 Frame::new()
                     .fill(t.bg_input)
-                    .stroke(Stroke::new(1.0, t.border))
+                    .stroke(Stroke::new(1.0_f32, t.border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(10, 14))
                     .show(ui, |ui| {
@@ -1278,7 +1278,7 @@ impl KlickrApp {
                         t.bg_input
                     };
                     let row_stroke = Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if is_selected {
                             with_alpha(t.blue, 175)
                         } else {
@@ -1358,7 +1358,7 @@ impl KlickrApp {
                                     ui.painter().rect_stroke(
                                         rel_rect,
                                         CornerRadius::same(4),
-                                        Stroke::new(1.0, t.border),
+                                        Stroke::new(1.0_f32, t.border),
                                         StrokeKind::Inside,
                                     );
                                     paint_up_down_arrows(
@@ -1477,7 +1477,7 @@ impl KlickrApp {
             let total_w = ui.available_width();
             Frame::new()
                 .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0, t.border))
+                .stroke(Stroke::new(1.0_f32, t.border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(3))
                 .show(ui, |ui| {
@@ -1504,7 +1504,7 @@ impl KlickrApp {
                                 ui.painter().rect_stroke(
                                     rect,
                                     CornerRadius::same(6),
-                                    Stroke::new(1.0, t.border_strong),
+                                    Stroke::new(1.0_f32, t.border_strong),
                                     StrokeKind::Inside,
                                 );
                             }
@@ -1834,7 +1834,7 @@ impl KlickrApp {
                         .color(t.text_primary),
                 )
                 .fill(t.bg_elevated)
-                .stroke(Stroke::new(1.0, t.border))
+                .stroke(Stroke::new(1.0_f32, t.border))
                 .corner_radius(CornerRadius::same(7));
                 if ui
                     .add(browse_btn)
@@ -1867,7 +1867,7 @@ impl KlickrApp {
                     for (idx, exe) in cfg.excluded_exes.iter().enumerate() {
                         Frame::new()
                             .fill(t.bg_elevated)
-                            .stroke(Stroke::new(1.0, t.border))
+                            .stroke(Stroke::new(1.0_f32, t.border))
                             .corner_radius(CornerRadius::same(12))
                             .inner_margin(Margin::symmetric(8, 4))
                             .show(ui, |ui| {
@@ -2016,7 +2016,7 @@ impl KlickrApp {
                     .add(
                         egui::Button::new(RichText::new("Open Config").size(11.0))
                             .fill(t.bg_elevated)
-                            .stroke(Stroke::new(1.0, t.border))
+                            .stroke(Stroke::new(1.0_f32, t.border))
                             .corner_radius(CornerRadius::same(7))
                             .min_size(Vec2::new(btn_w, 27.0)),
                     )
@@ -2030,7 +2030,7 @@ impl KlickrApp {
                     .add(
                         egui::Button::new(RichText::new("Open Packs").size(11.0))
                             .fill(t.bg_elevated)
-                            .stroke(Stroke::new(1.0, t.border))
+                            .stroke(Stroke::new(1.0_f32, t.border))
                             .corner_radius(CornerRadius::same(7))
                             .min_size(Vec2::new(btn_w, 27.0)),
                     )
@@ -2049,7 +2049,7 @@ impl KlickrApp {
                                 .color(t.crimson),
                         )
                         .fill(with_alpha(t.crimson, if t.is_dark { 22 } else { 14 }))
-                        .stroke(Stroke::new(1.0, with_alpha(t.crimson, 95)))
+                        .stroke(Stroke::new(1.0_f32, with_alpha(t.crimson, 95)))
                         .corner_radius(CornerRadius::same(7))
                         .min_size(Vec2::new(btn_w, 27.0)),
                     )
@@ -2081,6 +2081,7 @@ impl KlickrApp {
         if scrim_clicked {
             keep_open = false;
         }
+        let mut close_clicked = false;
         egui::Window::new("Licenses & Credits")
             .open(&mut keep_open)
             .collapsible(false)
@@ -2090,7 +2091,7 @@ impl KlickrApp {
             .frame(
                 Frame::new()
                     .fill(t.bg_card)
-                    .stroke(Stroke::new(1.0, t.border_strong))
+                    .stroke(Stroke::new(1.0_f32, t.border_strong))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(14)),
             )
@@ -2194,17 +2195,20 @@ impl KlickrApp {
                         .add(
                             egui::Button::new(RichText::new("Close").size(12.0).strong())
                                 .fill(t.bg_elevated)
-                                .stroke(Stroke::new(1.0, t.border))
+                                .stroke(Stroke::new(1.0_f32, t.border))
                                 .corner_radius(CornerRadius::same(7))
                                 .min_size(Vec2::new(72.0, 26.0)),
                         )
                         .clicked()
                     {
-                        keep_open = false;
+                        close_clicked = true;
                     }
                 });
             });
 
+        if close_clicked {
+            keep_open = false;
+        }
         self.credits_open = keep_open;
     }
 
@@ -2300,7 +2304,7 @@ impl eframe::App for KlickrApp {
             .frame(
                 Frame::new()
                     .fill(t.bg_base)
-                    .stroke(Stroke::new(1.0, t.border))
+                    .stroke(Stroke::new(1.0_f32, t.border))
                     .inner_margin(Margin::same(12)),
             )
             .show(ctx, |ui| {
@@ -2396,7 +2400,7 @@ fn open_custom_packs_folder() {
 fn card_frame(ui: &mut egui::Ui, theme: Theme, add_contents: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
         .fill(theme.bg_card)
-        .stroke(Stroke::new(1.0, theme.border))
+        .stroke(Stroke::new(1.0_f32, theme.border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(12))
         .show(ui, add_contents);
@@ -2416,7 +2420,7 @@ fn divider(ui: &mut egui::Ui, theme: Theme) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().line_segment(
         [rect.left_center(), rect.right_center()],
-        Stroke::new(1.0, theme.border),
+        Stroke::new(1.0_f32, theme.border),
     );
     ui.add_space(6.0);
 }
@@ -2431,7 +2435,7 @@ fn pill_badge(
 ) {
     Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
@@ -2446,7 +2450,7 @@ fn pill_badge(
 fn inline_notice(ui: &mut egui::Ui, accent: Color32, text: &str, tooltip: &str) {
     Frame::new()
         .fill(with_alpha(accent, 22))
-        .stroke(Stroke::new(1.0, with_alpha(accent, 85)))
+        .stroke(Stroke::new(1.0_f32, with_alpha(accent, 85)))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
@@ -2511,9 +2515,9 @@ fn pill_switch(
         theme.bg_elevated
     };
     let track_stroke = if *on {
-        Stroke::new(1.0, with_alpha(accent, 220))
+        Stroke::new(1.0_f32, with_alpha(accent, 220))
     } else {
-        Stroke::new(1.0, theme.border_strong)
+        Stroke::new(1.0_f32, theme.border_strong)
     };
 
     let radius = CornerRadius::same(11);
@@ -2525,7 +2529,7 @@ fn pill_switch(
         ui.painter().rect_stroke(
             rect.expand(1.5),
             CornerRadius::same(12),
-            Stroke::new(1.0, theme.blue),
+            Stroke::new(1.0_f32, theme.blue),
             StrokeKind::Inside,
         );
     }
@@ -2571,13 +2575,13 @@ fn speaker_toggle_button(ui: &mut egui::Ui, muted: bool, theme: Theme) -> bool {
     ];
     ui.painter().add(Shape::convex_polygon(cone, color, Stroke::NONE));
     if muted {
-        let s = Stroke::new(1.5, color);
+        let s = Stroke::new(1.5_f32, color);
         ui.painter()
             .line_segment([Pos2::new(c.x + 3.5, c.y - 2.5), Pos2::new(c.x + 7.5, c.y + 2.5)], s);
         ui.painter()
             .line_segment([Pos2::new(c.x + 7.5, c.y - 2.5), Pos2::new(c.x + 3.5, c.y + 2.5)], s);
     } else {
-        let s = Stroke::new(1.3, color);
+        let s = Stroke::new(1.3_f32, color);
         ui.painter().line_segment(
             [Pos2::new(c.x + 4.0, c.y - 2.8), Pos2::new(c.x + 4.0, c.y + 2.8)],
             s,
@@ -2603,7 +2607,7 @@ fn preview_icon_button(ui: &mut egui::Ui, theme: Theme) -> bool {
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(6),
-        Stroke::new(1.0, if resp.hovered() { theme.blue } else { theme.border }),
+        Stroke::new(1.0_f32, if resp.hovered() { theme.blue } else { theme.border }),
         StrokeKind::Inside,
     );
     let c = rect.center();
@@ -2638,7 +2642,7 @@ fn trash_icon_button(ui: &mut egui::Ui, theme: Theme) -> bool {
         rect,
         CornerRadius::same(6),
         Stroke::new(
-            1.0,
+            1.0_f32,
             if resp.hovered() {
                 theme.crimson
             } else {
@@ -2653,7 +2657,7 @@ fn trash_icon_button(ui: &mut egui::Ui, theme: Theme) -> bool {
     } else {
         theme.text_secondary
     };
-    let s = Stroke::new(1.25, color);
+    let s = Stroke::new(1.25_f32, color);
     // Lid + handle
     ui.painter()
         .line_segment([Pos2::new(c.x - 4.5, c.y - 3.0), Pos2::new(c.x + 4.5, c.y - 3.0)], s);
@@ -2680,7 +2684,7 @@ fn icon_close_button(ui: &mut egui::Ui, color: Color32, tooltip: &str) -> bool {
     } else {
         color
     };
-    let s = Stroke::new(1.4, stroke_color);
+    let s = Stroke::new(1.4_f32, stroke_color);
     ui.painter()
         .line_segment([Pos2::new(c.x - 3.2, c.y - 3.2), Pos2::new(c.x + 3.2, c.y + 3.2)], s);
     ui.painter()
@@ -2697,11 +2701,11 @@ fn paint_checkmark(painter: &egui::Painter, center: Pos2, size: f32, color: Colo
         Pos2::new(center.x - half * 0.2, center.y + half * 0.72),
         Pos2::new(center.x + half, center.y - half * 0.65),
     ];
-    painter.add(Shape::line(pts, Stroke::new(1.8, color)));
+    painter.add(Shape::line(pts, Stroke::new(1.8_f32, color)));
 }
 
 fn paint_up_down_arrows(painter: &egui::Painter, center: Pos2, color: Color32) {
-    let s = Stroke::new(1.15, color);
+    let s = Stroke::new(1.15_f32, color);
     // Up arrow (left)
     let lx = center.x - 3.2;
     painter.line_segment([Pos2::new(lx, center.y + 3.5), Pos2::new(lx, center.y - 3.5)], s);
@@ -2723,7 +2727,7 @@ fn paint_shield(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
         Pos2::new(center.x - r * 0.65, center.y + r * 0.25),
         Pos2::new(center.x - r * 0.78, center.y - r * 0.58),
     ];
-    painter.add(Shape::convex_polygon(pts, with_alpha(color, 36), Stroke::new(1.3, color)));
+    painter.add(Shape::convex_polygon(pts, with_alpha(color, 36), Stroke::new(1.3_f32, color)));
     paint_checkmark(painter, Pos2::new(center.x, center.y + 0.5), r * 0.95, color);
 }
 
@@ -2740,7 +2744,7 @@ fn paint_mini_pill(
     let h = 14.0;
     let rect = Rect::from_min_size(Pos2::new(left_center.x, left_center.y - h * 0.5), Vec2::new(w, h));
     painter.rect_filled(rect, CornerRadius::same(4), bg);
-    painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, border), StrokeKind::Inside);
+    painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, border), StrokeKind::Inside);
     painter.galley(
         Pos2::new(rect.left() + 5.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -2781,7 +2785,7 @@ fn paint_velocity_bars(
         ui.painter().rect_stroke(
             bar_rect,
             CornerRadius::same(2),
-            Stroke::new(1.0, if lit { with_alpha(active_color, 180) } else { border }),
+            Stroke::new(1.0_f32, if lit { with_alpha(active_color, 180) } else { border }),
             StrokeKind::Inside,
         );
     }

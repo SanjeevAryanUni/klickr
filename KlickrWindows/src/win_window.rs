@@ -66,7 +66,7 @@ pub fn apply_win11_style(hwnd: isize, dark: bool) {
         let _ = DwmSetWindowAttribute(
             raw_hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            (&corner_pref as *const _).cast::<c_void>(),
+            std::ptr::addr_of!(corner_pref).cast::<c_void>(),
             std::mem::size_of_val(&corner_pref) as u32,
         );
     }
