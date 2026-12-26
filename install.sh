@@ -233,13 +233,12 @@ stop_macos_app() {
         if command -v osascript >/dev/null 2>&1; then
             osascript -e 'tell application "Klickr" to quit' >/dev/null 2>&1 || true
         fi
-        local i
-        for i in 1 2 3 4 5; do
+        for _ in 1 2 3 4 5; do
             pgrep -x Klickr >/dev/null 2>&1 || return 0
             sleep 0.2
         done
         pkill -x Klickr >/dev/null 2>&1 || true
-        for i in 1 2 3 4 5 6 7 8 9 10; do
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
             pgrep -x Klickr >/dev/null 2>&1 || return 0
             sleep 0.2
         done
