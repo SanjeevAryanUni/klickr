@@ -90,19 +90,22 @@ Prebuilt releases ship with `SHA256SUMS.txt` verification and SLSA/Sigstore buil
 
 </details>
 
-### Package Managers (manifests ready, submissions pending)
+### Package Managers
 
-Homebrew, winget, and AUR manifests live in [`packaging/`](packaging/) with
-real `v2.3.0` checksums, but they have **not yet been accepted upstream** —
-`brew install --cask klickr` / `winget install SanjeevAryanUni.Klickr` /
-`yay -S klickr-bin` will not resolve until those submissions land. You can
-test the local manifests today:
+**macOS (Homebrew tap):**
 
 ```bash
-brew install --cask ./packaging/homebrew/klickr.rb          # macOS
-winget install --manifest packaging/winget                  # Windows
-cd packaging/aur && makepkg -si                             # Arch Linux
+brew tap SanjeevAryanUni/klickr
+brew install --cask klickr
 ```
+
+**Windows (winget):** submission in review at
+[microsoft/winget-pkgs#518024](https://github.com/microsoft/winget-pkgs/pull/518024);
+once merged, `winget install SanjeevAryanUni.Klickr` will work. Until then,
+test the local manifest: `winget install --manifest packaging/winget`
+
+**Arch Linux (AUR):** manifest ready in [`packaging/aur/`](packaging/aur/),
+not yet submitted; build locally with `cd packaging/aur && makepkg -si`.
 
 ---
 
