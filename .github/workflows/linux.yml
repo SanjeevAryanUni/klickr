@@ -8,6 +8,8 @@ on:
       - "KlickrWindows/src/*.rs"
       - "KlickrWindows/Cargo.toml"
       - "Klickr/Sources/KlickrCore/Resources/SoundPacks/**"
+      - "packaging/**"
+      - "install.sh"
       - ".github/workflows/linux.yml"
   pull_request:
     branches: [main]
@@ -16,6 +18,8 @@ on:
       - "KlickrWindows/src/*.rs"
       - "KlickrWindows/Cargo.toml"
       - "Klickr/Sources/KlickrCore/Resources/SoundPacks/**"
+      - "packaging/**"
+      - "install.sh"
       - ".github/workflows/linux.yml"
   workflow_dispatch:
 
@@ -38,6 +42,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: KlickrLinux
+
+      - name: Validate shell scripts
+        run: bash -n install.sh packaging/build_rpm.sh
 
       - name: Run unit tests
         run: cargo test --manifest-path KlickrLinux/Cargo.toml

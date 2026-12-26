@@ -1,9 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -11,62 +13,127 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, DIB_RGB_COLORS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, HMENU, ICONINFO,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
+    TranslateMessage, GWLP_USERDATA, HICON, HMENU, HWND_BROADCAST, ICONINFO, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMESUSPEND, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-use klickr::config::{config_file_path, custom_packs_dir};
-use klickr::dsp::PcmBuffer;
-use klickr::keygroup::{vk, KeyGroup, KeyPhase};
-use klickr::pack::{load_all_packs, SoundPack};
-use klickr::velocity::{VelocityMode, VelocityTier};
+use klickr::pack::SoundPack;
 
-use crate::{autostart, hook, hotkey, AppState, AppStatus};
+use crate::state::{AppState, AppStatus, UiCommand};
+use crate::{hook, hotkey, win_window};
+
+pub const MSG_SHOW_POPOVER_NAME: &str = "KlickrShowPopover";
 
 pub const WM_TRAYICON: u32 = WM_APP + 1;
 pub const WM_STATUS_CHANGED: u32 = WM_APP + 2;
+pub const WM_HOTKEY_SETTING_CHANGED: u32 = WM_APP + 10;
 
 const TRAY_ICON_ID: u32 = 1;
 const WINDOW_CLASS: &str = "KlickrTrayWindowClass";
+const BRAND_ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
+const CMD_OPEN_POPOVER: usize = 1000;
 const CMD_TOGGLE_MUTE: usize = 1001;
-const CMD_TOGGLE_RELEASE: usize = 1002;
-const CMD_TOGGLE_SPATIAL: usize = 1003;
-const CMD_TOGGLE_PITCH: usize = 1004;
-const CMD_TOGGLE_MIC_MUTE: usize = 1005;
-const CMD_TOGGLE_AUTOSTART: usize = 1006;
-const CMD_TOGGLE_MODIFIERS: usize = 1007;
-const CMD_TOGGLE_REPEAT: usize = 1008;
 const CMD_TEST_SOUND: usize = 1010;
-const CMD_OPEN_PACKS: usize = 1011;
-const CMD_OPEN_CONFIG: usize = 1012;
 const CMD_QUIT: usize = 1013;
-
-const CMD_VOLUME_BASE: usize = 1100;
-const VOLUME_PRESETS: [f64; 5] = [0.0, 0.25, 0.50, 0.75, 1.0];
-
-const CMD_TONE_BASE: usize = 1200;
-const TONE_PRESETS: [(&str, f64); 3] = [("Thock (Warm)", -0.6), ("Neutral", 0.0), ("Clack (Crisp)", 0.6)];
-
-const CMD_VELOCITY_BASE: usize = 1300;
 const CMD_PACK_BASE: usize = 2000;
+
+/// Owns the dedicated Win32 tray window thread and tears down the notification icon cleanly.
+pub struct TrayHandle {
+    state: Arc<AppState>,
+    stopping_from_main: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TrayHandle {
+    pub fn stop(&mut self) {
+        self.stopping_from_main.store(true, Ordering::Release);
+        let hwnd = self.state.tray_hwnd();
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+            }
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct IconSet {
+    active: HICON,
+    muted: HICON,
+    mic_active: HICON,
+    excluded_app: HICON,
+    error: HICON,
+}
+
+impl IconSet {
+    unsafe fn create(size: i32, high_contrast: bool) -> Self {
+        Self {
+            active: create_status_icon(AppStatus::Active, size, high_contrast),
+            muted: create_status_icon(AppStatus::Muted, size, high_contrast),
+            mic_active: create_status_icon(AppStatus::MicActive, size, high_contrast),
+            excluded_app: create_status_icon(AppStatus::ExcludedApp, size, high_contrast),
+            error: create_status_icon(AppStatus::Error, size, high_contrast),
+        }
+    }
+
+    fn icon_for(&self, status: AppStatus) -> HICON {
+        match status {
+            AppStatus::Active => self.active,
+            AppStatus::Muted => self.muted,
+            AppStatus::MicActive => self.mic_active,
+            AppStatus::ExcludedApp => self.excluded_app,
+            AppStatus::Error => self.error,
+        }
+    }
+
+    unsafe fn destroy(&mut self) {
+        for icon in [
+            &mut self.active,
+            &mut self.muted,
+            &mut self.mic_active,
+            &mut self.excluded_app,
+            &mut self.error,
+        ] {
+            if !icon.is_null() {
+                DestroyIcon(*icon);
+                *icon = ptr::null_mut();
+            }
+        }
+    }
+}
 
 struct TrayContext {
     state: Arc<AppState>,
     hwnd: HWND,
-    icon_active: HICON,
-    icon_muted: HICON,
+    stopping_from_main: Arc<AtomicBool>,
+    icons: RefCell<IconSet>,
+    icon_size: Cell<i32>,
+    high_contrast: Cell<bool>,
     menu_packs: RefCell<Vec<SoundPack>>,
+    show_popover_msg: u32,
+    was_visible_on_lbuttondown: Cell<bool>,
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -79,10 +146,53 @@ fn copy_tip(dest: &mut [u16; 128], text: &str) {
     dest[..wide.len()].copy_from_slice(&wide);
 }
 
-/// Runs the hidden tray message-only window loop until Quit.
-pub fn run_tray_loop(state: Arc<AppState>) {
+/// Signals an already-running Klickr instance to reveal its popover cleanly.
+pub fn signal_existing_instance() {
+    let msg_name = to_wide_null(MSG_SHOW_POPOVER_NAME);
+    let class_name = to_wide_null(WINDOW_CLASS);
+    unsafe {
+        let msg = RegisterWindowMessageW(msg_name.as_ptr());
+        if msg == 0 {
+            return;
+        }
+        let existing = FindWindowW(class_name.as_ptr(), ptr::null());
+        if !existing.is_null() {
+            PostMessageW(existing, msg, 0, 0);
+        } else {
+            PostMessageW(HWND_BROADCAST, msg, 0, 0);
+        }
+    }
+}
+
+/// Spawns the hidden Win32 tray window message loop on a dedicated thread.
+pub fn run_tray_thread(state: Arc<AppState>) -> TrayHandle {
+    let thread_state = Arc::clone(&state);
+    let stopping_from_main = Arc::new(AtomicBool::new(false));
+    let thread_stopping = Arc::clone(&stopping_from_main);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+
+    let handle = thread::Builder::new()
+        .name("klickr-tray".to_string())
+        .spawn(move || run_tray_loop(thread_state, thread_stopping, ready_tx))
+        .ok();
+
+    let _ = ready_rx.recv();
+
+    TrayHandle {
+        state,
+        stopping_from_main,
+        handle,
+    }
+}
+
+fn run_tray_loop(
+    state: Arc<AppState>,
+    stopping_from_main: Arc<AtomicBool>,
+    ready_tx: mpsc::SyncSender<()>,
+) {
     let class_name = to_wide_null(WINDOW_CLASS);
     let title = to_wide_null("Klickr");
+    let show_msg_name = to_wide_null(MSG_SHOW_POPOVER_NAME);
 
     unsafe {
         let hinstance = GetModuleHandleW(ptr::null());
@@ -92,8 +202,6 @@ pub fn run_tray_loop(state: Arc<AppState>) {
         wc.lpszClassName = class_name.as_ptr();
         RegisterClassW(&wc);
 
-        // Invisible zero-size top-level tool window (avoids Alt+Tab/taskbar entries and
-        // ensures SetForegroundWindow + TrackPopupMenu outside-click dismissal work reliably).
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
@@ -109,27 +217,37 @@ pub fn run_tray_loop(state: Arc<AppState>) {
             ptr::null(),
         );
         if hwnd.is_null() {
+            let _ = ready_tx.send(());
             return;
         }
 
-        let icon_active = create_keyboard_icon(true);
-        let icon_muted = create_keyboard_icon(false);
+        let show_popover_msg = RegisterWindowMessageW(show_msg_name.as_ptr());
+        let dpi = {
+            let d = GetDpiForWindow(hwnd);
+            if d == 0 { 96 } else { d }
+        };
+        let icon_size = small_icon_size_for_dpi(dpi);
+        let high_contrast = win_window::detect_high_contrast();
+        let icons = IconSet::create(icon_size, high_contrast);
         let initial_packs = state.packs_snapshot();
 
         let ctx = Box::into_raw(Box::new(TrayContext {
             state: Arc::clone(&state),
             hwnd,
-            icon_active,
-            icon_muted,
+            stopping_from_main,
+            icons: RefCell::new(icons),
+            icon_size: Cell::new(icon_size),
+            high_contrast: Cell::new(high_contrast),
             menu_packs: RefCell::new(initial_packs),
+            show_popover_msg,
+            was_visible_on_lbuttondown: Cell::new(false),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as isize);
         state.set_tray_hwnd(hwnd as usize);
 
         add_tray_icon(&*ctx);
-        if state.config_snapshot().hotkey_enabled {
-            hotkey::register_mute_hotkey(hwnd);
-        }
+        apply_hotkey_registration(&*ctx, state.config_snapshot().hotkey_enabled);
+        let _ = ready_tx.send(());
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -142,13 +260,8 @@ pub fn run_tray_loop(state: Arc<AppState>) {
         state.set_tray_hwnd(0);
         remove_tray_icon(hwnd);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        let owned = Box::from_raw(ctx);
-        if !owned.icon_active.is_null() {
-            DestroyIcon(owned.icon_active);
-        }
-        if !owned.icon_muted.is_null() {
-            DestroyIcon(owned.icon_muted);
-        }
+        let mut owned = Box::from_raw(ctx);
+        owned.icons.get_mut().destroy();
         DestroyWindow(hwnd);
     }
 }
@@ -166,13 +279,30 @@ unsafe extern "system" fn wnd_proc(
     // Shared reference avoids &mut aliasing UB during TrackPopupMenu's nested modal message pump.
     let ctx = &*ptr;
 
+    if ctx.show_popover_msg != 0 && msg == ctx.show_popover_msg {
+        reveal_popover_from_tray(ctx);
+        return 0;
+    }
+
     match msg {
         WM_TRAYICON => {
             let event = (lparam as u32) & 0xFFFF;
-            if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-                show_context_menu(ctx);
-            } else if event == WM_LBUTTONDBLCLK {
-                toggle_mute(ctx);
+            match event {
+                WM_LBUTTONDOWN => {
+                    let pop_hwnd = ctx.state.popover_hwnd();
+                    ctx.was_visible_on_lbuttondown
+                        .set(win_window::is_window_visible(pop_hwnd));
+                }
+                WM_LBUTTONUP => {
+                    handle_left_click_toggle(ctx);
+                }
+                WM_MBUTTONUP | WM_LBUTTONDBLCLK => {
+                    toggle_mute(ctx);
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    show_context_menu(ctx);
+                }
+                _ => {}
             }
             0
         }
@@ -180,15 +310,59 @@ unsafe extern "system" fn wnd_proc(
             modify_tray_icon(ctx);
             0
         }
+        WM_HOTKEY_SETTING_CHANGED => {
+            let enabled = ctx.state.config_snapshot().hotkey_enabled;
+            apply_hotkey_registration(ctx, enabled);
+            0
+        }
         WM_HOTKEY => {
-            if wparam as i32 == hotkey::HOTKEY_MUTE_ID && ctx.state.config_snapshot().hotkey_enabled {
+            if wparam as i32 == hotkey::HOTKEY_MUTE_ID && ctx.state.config_snapshot().hotkey_enabled
+            {
                 toggle_mute(ctx);
             }
+            0
+        }
+        WM_POWERBROADCAST => {
+            if wparam == PBT_APMRESUMESUSPEND as usize {
+                hook::reset_tracker();
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam & 0xFFFF) as u32;
+            let dpi = if new_dpi == 0 { 96 } else { new_dpi };
+            let next_size = small_icon_size_for_dpi(dpi);
+            if next_size != ctx.icon_size.get() {
+                ctx.icon_size.set(next_size);
+                rebuild_tray_icons(ctx);
+                modify_tray_icon(ctx);
+            }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            let hc = win_window::detect_high_contrast();
+            if hc != ctx.high_contrast.get() {
+                ctx.high_contrast.set(hc);
+                rebuild_tray_icons(ctx);
+                modify_tray_icon(ctx);
+            }
+            ctx.state.request_repaint_if_visible();
             0
         }
         WM_COMMAND => {
             let cmd = wparam & 0xFFFF;
             handle_command(ctx, cmd);
+            0
+        }
+        WM_CLOSE => {
+            if !ctx.stopping_from_main.load(Ordering::Acquire) {
+                ctx.state.send_ui_command(UiCommand::Quit);
+                let pop_hwnd = ctx.state.popover_hwnd();
+                if pop_hwnd != 0 {
+                    PostMessageW(pop_hwnd as HWND, WM_CLOSE, 0, 0);
+                }
+            }
+            DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
@@ -199,48 +373,108 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn status_label(status: AppStatus) -> &'static str {
+fn handle_left_click_toggle(ctx: &TrayContext) {
+    let pop_hwnd = ctx.state.popover_hwnd();
+    let was_visible_on_down = ctx.was_visible_on_lbuttondown.replace(false);
+    let is_visible_now = win_window::is_window_visible(pop_hwnd);
+    let just_hid_from_focus = win_window::ms_since_last_hide() < 220;
+
+    if was_visible_on_down || is_visible_now || just_hid_from_focus {
+        ctx.state.send_ui_command(UiCommand::HidePopover);
+    } else {
+        reveal_popover_from_tray(ctx);
+    }
+}
+
+fn reveal_popover_from_tray(ctx: &TrayContext) {
+    let pop_hwnd = ctx.state.popover_hwnd();
+    if pop_hwnd != 0 && !win_window::is_window_visible(pop_hwnd) {
+        win_window::prepare_show_async(pop_hwnd, ctx.hwnd as usize, 368.0, 616.0);
+    }
+    ctx.state.send_ui_command(UiCommand::ShowPopover);
+}
+
+unsafe fn apply_hotkey_registration(ctx: &TrayContext, enabled: bool) {
+    if enabled {
+        match hotkey::register_mute_hotkey(ctx.hwnd) {
+            Ok(()) => ctx.state.set_hotkey_error(None),
+            Err(err) => ctx.state.set_hotkey_error(Some(err)),
+        }
+    } else {
+        hotkey::unregister_mute_hotkey(ctx.hwnd);
+        ctx.state.set_hotkey_error(None);
+    }
+}
+
+unsafe fn rebuild_tray_icons(ctx: &TrayContext) {
+    let new_set = IconSet::create(ctx.icon_size.get(), ctx.high_contrast.get());
+    let mut old_set = std::mem::replace(&mut *ctx.icons.borrow_mut(), new_set);
+    old_set.destroy();
+}
+
+unsafe fn small_icon_size_for_dpi(dpi: u32) -> i32 {
+    let sm = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+    sm.clamp(16, 64)
+}
+
+fn format_tooltip(status: AppStatus, detail: &str, volume: f64) -> String {
+    let detail_trimmed = detail.trim();
     match status {
-        AppStatus::Active => "Active",
-        AppStatus::Muted => "Muted",
-        AppStatus::MicActive => "Paused (Mic Active)",
-        AppStatus::ExcludedApp => "Paused (Excluded App)",
+        AppStatus::Active => format!("Klickr — Active ({}%)", (volume * 100.0).round() as i32),
+        AppStatus::Muted => "Klickr — Muted".to_string(),
+        AppStatus::MicActive => {
+            if detail_trimmed.is_empty() {
+                "Klickr — Paused (Mic Active)".to_string()
+            } else {
+                format!("Klickr — Mic Active ({})", detail_trimmed)
+            }
+        }
+        AppStatus::ExcludedApp => {
+            if detail_trimmed.is_empty() {
+                "Klickr — Paused (Excluded App)".to_string()
+            } else {
+                format!("Klickr — Paused ({})", detail_trimmed)
+            }
+        }
+        AppStatus::Error => {
+            if detail_trimmed.is_empty() {
+                "Klickr — Error".to_string()
+            } else {
+                format!("Klickr — Error: {}", detail_trimmed)
+            }
+        }
     }
 }
 
 unsafe fn add_tray_icon(ctx: &TrayContext) {
     let status = ctx.state.current_status();
+    let detail = ctx.state.status_detail();
     let cfg = ctx.state.config_snapshot();
+
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = ctx.hwnd;
     nid.uID = TRAY_ICON_ID;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
-    nid.hIcon = if status == AppStatus::Active {
-        ctx.icon_active
-    } else {
-        ctx.icon_muted
-    };
-    let tip = format!("Klickr — {} ({}%)", status_label(status), (cfg.volume * 100.0).round() as i32);
+    nid.hIcon = ctx.icons.borrow().icon_for(status);
+    let tip = format_tooltip(status, &detail, cfg.volume);
     copy_tip(&mut nid.szTip, &tip);
     Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
 unsafe fn modify_tray_icon(ctx: &TrayContext) {
     let status = ctx.state.current_status();
+    let detail = ctx.state.status_detail();
     let cfg = ctx.state.config_snapshot();
+
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = ctx.hwnd;
     nid.uID = TRAY_ICON_ID;
     nid.uFlags = NIF_ICON | NIF_TIP;
-    nid.hIcon = if status == AppStatus::Active {
-        ctx.icon_active
-    } else {
-        ctx.icon_muted
-    };
-    let tip = format!("Klickr — {} ({}%)", status_label(status), (cfg.volume * 100.0).round() as i32);
+    nid.hIcon = ctx.icons.borrow().icon_for(status);
+    let tip = format_tooltip(status, &detail, cfg.volume);
     copy_tip(&mut nid.szTip, &tip);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
@@ -253,13 +487,10 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-unsafe fn append_text_item(menu: HMENU, id: usize, label: &str, checked: bool, disabled: bool) {
+unsafe fn append_text_item(menu: HMENU, id: usize, label: &str, checked: bool) {
     let mut flags = MF_STRING;
     if checked {
         flags |= MF_CHECKED;
-    }
-    if disabled {
-        flags |= MF_GRAYED;
     }
     let wide = to_wide_null(label);
     AppendMenuW(menu, flags, id, wide.as_ptr());
@@ -280,10 +511,9 @@ unsafe fn append_separator(menu: HMENU) {
 unsafe fn show_context_menu(ctx: &TrayContext) {
     let cfg = ctx.state.config_snapshot();
     let status = ctx.state.current_status();
+    let detail = ctx.state.status_detail();
 
-    // Refresh packs snapshot so newly added custom packs appear right away.
-    let packs = load_all_packs();
-    ctx.state.replace_packs(packs.clone());
+    let packs = ctx.state.packs_snapshot();
     *ctx.menu_packs.borrow_mut() = packs;
 
     let menu = CreatePopupMenu();
@@ -291,24 +521,31 @@ unsafe fn show_context_menu(ctx: &TrayContext) {
         return;
     }
 
-    // Status header
-    let header = format!("Klickr: {}", status_label(status));
-    append_text_item(menu, 0, &header, false, true);
-    let mute_label = if cfg.is_enabled {
-        "Mute\tCtrl+Shift+M"
-    } else {
-        "Resume\tCtrl+Shift+M"
+    let header = match status {
+        AppStatus::ExcludedApp if !detail.trim().is_empty() => {
+            format!("Klickr — Paused ({})", detail.trim())
+        }
+        AppStatus::MicActive if !detail.trim().is_empty() => {
+            format!("Klickr — Mic Active ({})", detail.trim())
+        }
+        _ => format!("Klickr — {}", status.label()),
     };
-    append_text_item(menu, CMD_TOGGLE_MUTE, mute_label, false, false);
+    append_text_item(menu, CMD_OPEN_POPOVER, &header, false);
+    append_text_item(menu, CMD_OPEN_POPOVER, "&Open Klickr…", false);
+    let mute_label = if cfg.is_enabled {
+        "&Mute\tCtrl+Shift+M"
+    } else {
+        "&Resume\tCtrl+Shift+M"
+    };
+    append_text_item(menu, CMD_TOGGLE_MUTE, mute_label, false);
     append_separator(menu);
 
-    // Sound Pack submenu (Ref borrow is scoped so it drops strictly before TrackPopupMenu).
     let pack_menu = CreatePopupMenu();
     if !pack_menu.is_null() {
         {
             let menu_packs = ctx.menu_packs.borrow();
             if menu_packs.is_empty() {
-                append_text_item(pack_menu, 0, "No sound packs found", false, true);
+                append_text_item(pack_menu, CMD_OPEN_POPOVER, "No sound packs found", false);
             } else {
                 for (idx, pack) in menu_packs.iter().enumerate() {
                     let label = if pack.is_custom {
@@ -321,74 +558,16 @@ unsafe fn show_context_menu(ctx: &TrayContext) {
                         CMD_PACK_BASE + idx,
                         &label,
                         pack.id == cfg.selected_pack_id,
-                        false,
                     );
                 }
             }
         }
-        append_submenu(menu, "Sound Pack", pack_menu);
+        append_submenu(menu, "&Sound Pack", pack_menu);
     }
 
-    // Volume submenu
-    let vol_menu = CreatePopupMenu();
-    if !vol_menu.is_null() {
-        for (idx, preset) in VOLUME_PRESETS.iter().enumerate() {
-            let label = format!("{}%", (preset * 100.0).round() as i32);
-            let checked = (cfg.volume - preset).abs() < 0.03;
-            append_text_item(vol_menu, CMD_VOLUME_BASE + idx, &label, checked, false);
-        }
-        append_submenu(menu, "Volume", vol_menu);
-    }
-
-    // Tone submenu
-    let tone_menu = CreatePopupMenu();
-    if !tone_menu.is_null() {
-        for (idx, (label, preset)) in TONE_PRESETS.iter().enumerate() {
-            let checked = (cfg.tone_balance - preset).abs() < 0.25;
-            append_text_item(tone_menu, CMD_TONE_BASE + idx, label, checked, false);
-        }
-        append_submenu(menu, "Tone", tone_menu);
-    }
-
-    // Velocity submenu
-    let vel_menu = CreatePopupMenu();
-    if !vel_menu.is_null() {
-        append_text_item(
-            vel_menu,
-            CMD_VELOCITY_BASE,
-            "Adaptive Cadence (Default)",
-            cfg.velocity_mode == VelocityMode::Cadence,
-            false,
-        );
-        append_text_item(
-            vel_menu,
-            CMD_VELOCITY_BASE + 1,
-            "Fixed Medium",
-            cfg.velocity_mode == VelocityMode::Fixed,
-            false,
-        );
-        append_submenu(menu, "Velocity Mode", vel_menu);
-    }
-
+    append_text_item(menu, CMD_TEST_SOUND, "&Test Sound", false);
     append_separator(menu);
-
-    append_text_item(menu, CMD_TOGGLE_RELEASE, "Upstroke Release Sounds", cfg.release_enabled, false);
-    append_text_item(menu, CMD_TOGGLE_SPATIAL, "Spatial Stereo Panning", cfg.spatial_audio, false);
-    append_text_item(menu, CMD_TOGGLE_PITCH, "Natural Pitch Variation", cfg.pitch_variation, false);
-    append_text_item(menu, CMD_TOGGLE_MODIFIERS, "Play Modifier Keys", cfg.play_modifier_keys, false);
-    append_text_item(menu, CMD_TOGGLE_REPEAT, "Play Held-Key Repeat", cfg.play_key_repeat, false);
-    append_text_item(menu, CMD_TOGGLE_MIC_MUTE, "Auto-Mute on Mic Active", cfg.auto_mute_on_mic, false);
-    append_text_item(menu, CMD_TOGGLE_AUTOSTART, "Launch at Login", autostart::is_enabled(), false);
-
-    append_separator(menu);
-
-    append_text_item(menu, CMD_TEST_SOUND, "Test Sound", false, false);
-    append_text_item(menu, CMD_OPEN_PACKS, "Open Custom Packs Folder", false, false);
-    append_text_item(menu, CMD_OPEN_CONFIG, "Open Config File", false, false);
-
-    append_separator(menu);
-
-    append_text_item(menu, CMD_QUIT, "Quit", false, false);
+    append_text_item(menu, CMD_QUIT, "&Quit", false);
 
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
@@ -410,168 +589,46 @@ unsafe fn show_context_menu(ctx: &TrayContext) {
 fn toggle_mute(ctx: &TrayContext) {
     let mut cfg = ctx.state.config_snapshot();
     cfg.is_enabled = !cfg.is_enabled;
-    ctx.state.update_config(cfg.clone());
     if !cfg.is_enabled {
         hook::reset_tracker();
-        ctx.state.set_status(AppStatus::Muted);
-    } else if cfg.auto_mute_on_mic && ctx.state.is_mic_active() {
-        ctx.state.set_status(AppStatus::MicActive);
-    } else {
-        ctx.state.set_status(AppStatus::Active);
     }
+    ctx.state.update_config(cfg);
     unsafe {
         modify_tray_icon(ctx);
     }
+    ctx.state.request_repaint_if_visible();
 }
 
 fn handle_command(ctx: &TrayContext, cmd: usize) {
     match cmd {
+        CMD_OPEN_POPOVER => reveal_popover_from_tray(ctx),
         CMD_TOGGLE_MUTE => toggle_mute(ctx),
-        CMD_TOGGLE_RELEASE => {
-            let mut cfg = ctx.state.config_snapshot();
-            cfg.release_enabled = !cfg.release_enabled;
-            ctx.state.update_config(cfg);
-        }
-        CMD_TOGGLE_SPATIAL => {
-            let mut cfg = ctx.state.config_snapshot();
-            cfg.spatial_audio = !cfg.spatial_audio;
-            ctx.state.update_config(cfg);
-        }
-        CMD_TOGGLE_PITCH => {
-            let mut cfg = ctx.state.config_snapshot();
-            cfg.pitch_variation = !cfg.pitch_variation;
-            ctx.state.update_config(cfg);
-        }
-        CMD_TOGGLE_MODIFIERS => {
-            let mut cfg = ctx.state.config_snapshot();
-            cfg.play_modifier_keys = !cfg.play_modifier_keys;
-            ctx.state.update_config(cfg);
-        }
-        CMD_TOGGLE_REPEAT => {
-            let mut cfg = ctx.state.config_snapshot();
-            cfg.play_key_repeat = !cfg.play_key_repeat;
-            ctx.state.update_config(cfg);
-        }
-        CMD_TOGGLE_MIC_MUTE => {
-            let mut cfg = ctx.state.config_snapshot();
-            cfg.auto_mute_on_mic = !cfg.auto_mute_on_mic;
-            ctx.state.update_config(cfg.clone());
-            if cfg.is_enabled {
-                if cfg.auto_mute_on_mic && ctx.state.is_mic_active() {
-                    hook::reset_tracker();
-                    ctx.state.set_status(AppStatus::MicActive);
-                } else {
-                    ctx.state.set_status(AppStatus::Active);
+        CMD_TEST_SOUND => ctx.state.trigger_test_sound(),
+        CMD_QUIT => {
+            ctx.state.send_ui_command(UiCommand::Quit);
+            let pop_hwnd = ctx.state.popover_hwnd();
+            if pop_hwnd != 0 {
+                unsafe {
+                    PostMessageW(pop_hwnd as HWND, WM_CLOSE, 0, 0);
                 }
             }
-            unsafe {
-                modify_tray_icon(ctx);
-            }
-        }
-        CMD_TOGGLE_AUTOSTART => {
-            let current = autostart::is_enabled();
-            let _ = autostart::set_enabled(!current);
-        }
-        CMD_TEST_SOUND => {
-            let cfg = ctx.state.config_snapshot();
-            ctx.state.mixer.trigger_key(
-                KeyGroup::Alpha,
-                KeyPhase::Press,
-                VelocityTier::Hard,
-                vk::G,
-                1.0,
-                &cfg,
-                true,
-            );
-        }
-        CMD_OPEN_PACKS => {
-            let dir = custom_packs_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            open_shell_target(&dir.to_string_lossy());
-        }
-        CMD_OPEN_CONFIG => {
-            let path = config_file_path();
-            if !path.exists() {
-                let _ = ctx.state.config_snapshot().save_to_path(&path);
-            }
-            open_shell_target(&path.to_string_lossy());
-        }
-        CMD_QUIT => {
             unsafe {
                 PostQuitMessage(0);
             }
         }
-        c if (CMD_VOLUME_BASE..CMD_VOLUME_BASE + VOLUME_PRESETS.len()).contains(&c) => {
-            let mut cfg = ctx.state.config_snapshot();
-            cfg.volume = VOLUME_PRESETS[c - CMD_VOLUME_BASE];
-            ctx.state.update_config(cfg);
-            unsafe {
-                modify_tray_icon(ctx);
-            }
-        }
-        c if (CMD_TONE_BASE..CMD_TONE_BASE + TONE_PRESETS.len()).contains(&c) => {
-            let mut cfg = ctx.state.config_snapshot();
-            cfg.tone_balance = TONE_PRESETS[c - CMD_TONE_BASE].1;
-            ctx.state.mixer.set_tone_balance(cfg.tone_balance);
-            ctx.state.update_config(cfg);
-        }
-        CMD_VELOCITY_BASE => {
-            let mut cfg = ctx.state.config_snapshot();
-            cfg.velocity_mode = VelocityMode::Cadence;
-            ctx.state.update_config(cfg);
-        }
-        c if c == CMD_VELOCITY_BASE + 1 => {
-            let mut cfg = ctx.state.config_snapshot();
-            cfg.velocity_mode = VelocityMode::Fixed;
-            ctx.state.update_config(cfg);
-        }
         c if c >= CMD_PACK_BASE => {
             let selected = ctx.menu_packs.borrow().get(c - CMD_PACK_BASE).cloned();
-            let Some(pack) = selected else {
-                return;
-            };
-            let mut cfg = ctx.state.config_snapshot();
-            cfg.selected_pack_id = pack.id.clone();
-            ctx.state.update_config(cfg.clone());
-            ctx.state.load_pack_async(pack.clone());
-
-            // Isolated preview lets the user hear the newly selected switch immediately.
-            if cfg.volume > 0.001 {
-                if let Some(preview_path) = pack.preview_path() {
-                    let state = Arc::clone(&ctx.state);
-                    let gen = state.next_preview_generation();
-                    let vol = cfg.volume;
-                    std::thread::spawn(move || {
-                        if let Some(pcm) = PcmBuffer::load_wav(&preview_path) {
-                            if state.current_preview_generation() == gen {
-                                state.mixer.trigger_preview(Arc::new(pcm), vol);
-                            }
-                        }
-                    });
-                }
+            if let Some(pack) = selected {
+                ctx.state.select_pack(&pack.id);
+                ctx.state.request_repaint_if_visible();
             }
         }
         _ => {}
     }
 }
 
-fn open_shell_target(path: &str) {
-    let op = to_wide_null("open");
-    let target = to_wide_null(path);
-    unsafe {
-        ShellExecuteW(
-            ptr::null_mut(),
-            op.as_ptr(),
-            target.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            SW_SHOWNORMAL,
-        );
-    }
-}
-
 pub fn notify_status_changed(state: &AppState) {
-    let raw_hwnd = state.tray_hwnd.load(Ordering::Acquire);
+    let raw_hwnd = state.tray_hwnd();
     if raw_hwnd != 0 {
         unsafe {
             PostMessageW(raw_hwnd as HWND, WM_STATUS_CHANGED, 0, 0);
@@ -579,13 +636,22 @@ pub fn notify_status_changed(state: &AppState) {
     }
 }
 
-/// Renders a crisp 32x32 mechanical-keycap tray icon programmatically (no `.ico` required).
-unsafe fn create_keyboard_icon(active: bool) -> HICON {
-    const SIZE: i32 = 32;
+pub fn notify_hotkey_setting_changed(state: &AppState) {
+    let raw_hwnd = state.tray_hwnd();
+    if raw_hwnd != 0 {
+        unsafe {
+            PostMessageW(raw_hwnd as HWND, WM_HOTKEY_SETTING_CHANGED, 0, 0);
+        }
+    }
+}
+
+/// Creates a crisp DPI-scaled HICON from `assets/icon_64.rgba` with status badge compositing.
+unsafe fn create_status_icon(status: AppStatus, size: i32, high_contrast: bool) -> HICON {
+    let size = size.clamp(16, 64);
     let mut bmi: BITMAPINFO = std::mem::zeroed();
     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = SIZE;
-    bmi.bmiHeader.biHeight = -SIZE; // top-down DIB
+    bmi.bmiHeader.biWidth = size;
+    bmi.bmiHeader.biHeight = -size; // top-down DIB
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -608,17 +674,14 @@ unsafe fn create_keyboard_icon(active: bool) -> HICON {
         return ptr::null_mut();
     }
 
-    let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (SIZE * SIZE) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let color = sample_keycap_pixel(x, y, SIZE, active);
-            pixels[(y * SIZE + x) as usize] = color;
-        }
-    }
+    let bgra_pixels = composite_tray_icon_pixels(status, size, high_contrast);
+    let dst = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (size * size) as usize);
+    dst.copy_from_slice(&bgra_pixels);
 
-    // All-zero 1bpp AND mask so alpha channel drives transparency cleanly.
-    let mask_bytes = vec![0u8; ((SIZE * SIZE) / 8) as usize];
-    let hbm_mask = CreateBitmap(SIZE, SIZE, 1, 1, mask_bytes.as_ptr().cast());
+    // 1bpp AND mask rows MUST be WORD-aligned (2-byte aligned) for CreateBitmap.
+    let mask_row_bytes = (((size + 15) / 16) * 2) as usize;
+    let mask_bytes = vec![0u8; mask_row_bytes * size as usize];
+    let hbm_mask = CreateBitmap(size, size, 1, 1, mask_bytes.as_ptr().cast());
     if hbm_mask.is_null() {
         DeleteObject(hbm_color.cast());
         return ptr::null_mut();
@@ -638,63 +701,219 @@ unsafe fn create_keyboard_icon(active: bool) -> HICON {
     hicon
 }
 
-fn sample_keycap_pixel(x: i32, y: i32, size: i32, active: bool) -> u32 {
-    let pack = |r: u8, g: u8, b: u8, a: u8| -> u32 {
-        ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-    };
+fn composite_tray_icon_pixels(status: AppStatus, size: i32, high_contrast: bool) -> Vec<u32> {
+    let mut rgba = resample_brand_rgba_64(size);
+    let dim_muted = status == AppStatus::Muted;
 
-    // Rounded outer square (housing): margin 2..30, radius 6.
-    if !inside_rounded_rect(x, y, 2, 2, size - 2, size - 2, 6) {
-        return 0;
-    }
-
-    // Diagonal slash when muted/paused.
-    if !active && (x - y).abs() <= 1 && x >= 4 && x <= size - 4 {
-        return pack(220, 90, 90, 255);
-    }
-
-    // Inner raised keycap top: margin 6..26 (shifted up slightly for 3D keycap bevel).
-    if inside_rounded_rect(x, y, 6, 4, size - 6, size - 10, 4) {
-        // Subtle tactile legend / horizontal wave bar inside the keycap.
-        if y >= 11 && y <= 14 && x >= 10 && x <= 21 {
-            return if active {
-                pack(255, 255, 255, 255)
-            } else {
-                pack(190, 195, 205, 255)
-            };
+    if dim_muted {
+        for px in &mut rgba {
+            let luma = ((px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8) as u8;
+            px[0] = ((px[0] as u16 + luma as u16 * 2) / 3) as u8;
+            px[1] = ((px[1] as u16 + luma as u16 * 2) / 3) as u8;
+            px[2] = ((px[2] as u16 + luma as u16 * 2) / 3) as u8;
+            px[3] = ((px[3] as u16 * 185) / 255) as u8;
         }
-        return if active {
-            pack(56, 130, 246, 255) // Crisp mechanical blue cap
-        } else {
-            pack(108, 114, 125, 255) // Subdued slate when muted
-        };
     }
 
-    // Lower skirt / bezel
-    if active {
-        pack(30, 74, 160, 255)
-    } else {
-        pack(65, 70, 78, 255)
+    let s = size as f32;
+    let mut out = Vec::with_capacity((size * size) as usize);
+
+    for y in 0..size {
+        for x in 0..size {
+            let mut dst = rgba[(y * size + x) as usize];
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+
+            match status {
+                AppStatus::Active => {}
+                AppStatus::Muted => {
+                    // Crisp anti-aliased diagonal slash from top-left to bottom-right.
+                    let margin = s * 0.14;
+                    if fx >= margin && fx <= s - margin && fy >= margin && fy <= s - margin {
+                        let dist = ((fx - fy).abs()) / std::f32::consts::SQRT_2;
+                        let half_w = (s * 0.068).max(1.0);
+                        let border_w = half_w + 1.05;
+                        if dist <= border_w {
+                            let slash_cov = (half_w + 0.65 - dist).clamp(0.0, 1.0);
+                            let halo_cov = (border_w + 0.35 - dist).clamp(0.0, 1.0);
+                            if halo_cov > 0.0 {
+                                blend_over(&mut dst, [16, 18, 24, 245], halo_cov);
+                            }
+                            if slash_cov > 0.0 {
+                                let col = if high_contrast {
+                                    [255, 255, 255, 255]
+                                } else {
+                                    [239, 100, 97, 255]
+                                };
+                                blend_over(&mut dst, col, slash_cov);
+                            }
+                        }
+                    }
+                }
+                AppStatus::MicActive | AppStatus::ExcludedApp | AppStatus::Error => {
+                    let dot_r = (s * 0.21).max(3.1);
+                    let ring_r = dot_r + (s * 0.055).max(1.0);
+                    let cx = s - ring_r - (s * 0.02);
+                    let cy = s - ring_r - (s * 0.02);
+                    let dx = fx - cx;
+                    let dy = fy - cy;
+                    let d = (dx * dx + dy * dy).sqrt();
+
+                    if d <= ring_r + 0.6 {
+                        let ring_cov = (ring_r + 0.5 - d).clamp(0.0, 1.0);
+                        blend_over(&mut dst, [14, 16, 22, 255], ring_cov);
+
+                        let dot_cov = (dot_r + 0.5 - d).clamp(0.0, 1.0);
+                        if dot_cov > 0.0 {
+                            let dot_color = match status {
+                                AppStatus::MicActive => {
+                                    if high_contrast { [255, 232, 102, 255] } else { [228, 168, 98, 255] }
+                                }
+                                AppStatus::ExcludedApp => {
+                                    if high_contrast { [196, 204, 255, 255] } else { [123, 136, 232, 255] }
+                                }
+                                AppStatus::Error => {
+                                    if high_contrast { [255, 107, 107, 255] } else { [239, 83, 80, 255] }
+                                }
+                                _ => [255, 255, 255, 255],
+                            };
+                            blend_over(&mut dst, dot_color, dot_cov);
+
+                            // Subtle twin pause bars inside ExcludedApp dot when large enough.
+                            if status == AppStatus::ExcludedApp && size >= 20 {
+                                let bar_h = dot_r * 0.50;
+                                let bar_x_off = (dot_r * 0.30).max(1.0);
+                                let bar_half_w = (dot_r * 0.14).max(0.55);
+                                if dy.abs() <= bar_h
+                                    && ((dx - bar_x_off).abs() <= bar_half_w
+                                        || (dx + bar_x_off).abs() <= bar_half_w)
+                                {
+                                    blend_over(&mut dst, [18, 20, 28, 240], 0.9);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let packed = ((dst[3] as u32) << 24)
+                | ((dst[0] as u32) << 16)
+                | ((dst[1] as u32) << 8)
+                | (dst[2] as u32);
+            out.push(packed);
+        }
     }
+
+    out
 }
 
-fn inside_rounded_rect(x: i32, y: i32, left: i32, top: i32, right: i32, bottom: i32, r: i32) -> bool {
-    if x < left || x >= right || y < top || y >= bottom {
-        return false;
+fn blend_over(dst: &mut [u8; 4], src: [u8; 4], coverage: f32) {
+    let sa = (src[3] as f32 / 255.0) * coverage.clamp(0.0, 1.0);
+    if sa <= 0.001 {
+        return;
     }
-    let rx = if x < left + r {
-        left + r - x
-    } else if x >= right - r {
-        x - (right - r - 1)
-    } else {
-        0
+    let da = dst[3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.001 {
+        *dst = [0, 0, 0, 0];
+        return;
+    }
+    for ch in 0..3 {
+        let sc = src[ch] as f32;
+        let dc = dst[ch] as f32;
+        let blended = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+        dst[ch] = blended.round().clamp(0.0, 255.0) as u8;
+    }
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+fn resample_brand_rgba_64(dst_size: i32) -> Vec<[u8; 4]> {
+    const SRC_W: usize = 64;
+    const SRC_H: usize = 64;
+    let n = dst_size.max(1) as usize;
+    let mut out = Vec::with_capacity(n * n);
+
+    let sample = |sx: usize, sy: usize| -> [f32; 4] {
+        let idx = (sy.min(SRC_H - 1) * SRC_W + sx.min(SRC_W - 1)) * 4;
+        if idx + 3 >= BRAND_ICON_64_RGBA.len() {
+            return [0.0; 4];
+        }
+        [
+            BRAND_ICON_64_RGBA[idx] as f32,
+            BRAND_ICON_64_RGBA[idx + 1] as f32,
+            BRAND_ICON_64_RGBA[idx + 2] as f32,
+            BRAND_ICON_64_RGBA[idx + 3] as f32,
+        ]
     };
-    let ry = if y < top + r {
-        top + r - y
-    } else if y >= bottom - r {
-        y - (bottom - r - 1)
-    } else {
-        0
-    };
-    rx * rx + ry * ry <= r * r
+
+    for y in 0..n {
+        let fy = ((y as f32 + 0.5) * (SRC_H as f32 / n as f32)) - 0.5;
+        let y0 = fy.floor().clamp(0.0, (SRC_H - 1) as f32) as usize;
+        let y1 = (y0 + 1).min(SRC_H - 1);
+        let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+
+        for x in 0..n {
+            let fx = ((x as f32 + 0.5) * (SRC_W as f32 / n as f32)) - 0.5;
+            let x0 = fx.floor().clamp(0.0, (SRC_W - 1) as f32) as usize;
+            let x1 = (x0 + 1).min(SRC_W - 1);
+            let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+
+            let p00 = sample(x0, y0);
+            let p10 = sample(x1, y0);
+            let p01 = sample(x0, y1);
+            let p11 = sample(x1, y1);
+
+            let mut px = [0u8; 4];
+            for ch in 0..4 {
+                let top = p00[ch] * (1.0 - wx) + p10[ch] * wx;
+                let bot = p01[ch] * (1.0 - wx) + p11[ch] * wx;
+                px[ch] = (top * (1.0 - wy) + bot * wy)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            out.push(px);
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resamples_and_composites_all_status_icons_at_multiple_dpis() {
+        assert_eq!(BRAND_ICON_64_RGBA.len(), 64 * 64 * 4);
+        for size in [16, 20, 24, 32] {
+            let active = composite_tray_icon_pixels(AppStatus::Active, size, false);
+            let muted = composite_tray_icon_pixels(AppStatus::Muted, size, false);
+            let mic = composite_tray_icon_pixels(AppStatus::MicActive, size, false);
+            let excluded = composite_tray_icon_pixels(AppStatus::ExcludedApp, size, false);
+            let err = composite_tray_icon_pixels(AppStatus::Error, size, false);
+
+            assert_eq!(active.len(), (size * size) as usize);
+            assert!(active.iter().any(|&p| (p >> 24) > 0));
+            assert_ne!(active, muted);
+            assert_ne!(active, mic);
+            assert_ne!(mic, excluded);
+            assert_ne!(excluded, err);
+        }
+    }
+
+    #[test]
+    fn tooltip_formats_status_detail_cleanly() {
+        assert_eq!(
+            format_tooltip(AppStatus::Active, "", 0.8),
+            "Klickr — Active (80%)"
+        );
+        assert_eq!(
+            format_tooltip(AppStatus::MicActive, "Zoom.exe", 0.8),
+            "Klickr — Mic Active (Zoom.exe)"
+        );
+        assert_eq!(
+            format_tooltip(AppStatus::ExcludedApp, "discord.exe", 0.8),
+            "Klickr — Paused (discord.exe)"
+        );
+    }
 }

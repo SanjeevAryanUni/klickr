@@ -200,6 +200,7 @@ public struct SoundPack: Identifiable, Codable, Hashable, Sendable {
 
 public final class SoundPackLoader: @unchecked Sendable {
     public static let shared = SoundPackLoader()
+    public static let maxManifestBytes: Int64 = 2 * 1024 * 1024
 
     private init() {}
 
@@ -233,10 +234,12 @@ public final class SoundPackLoader: @unchecked Sendable {
             }
 
             let manifestURL = folderURL.appendingPathComponent("manifest.json")
-            guard let manifestValues = try? manifestURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+            guard let manifestValues = try? manifestURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
                   manifestValues.isRegularFile == true,
                   manifestValues.isSymbolicLink != true,
+                  (manifestValues.fileSize.map { Int64($0) <= Self.maxManifestBytes } ?? true),
                   let data = try? Data(contentsOf: manifestURL),
+                  Int64(data.count) <= Self.maxManifestBytes,
                   var pack = try? decoder.decode(SoundPack.self, from: data) else {
                 continue
             }
@@ -280,9 +283,11 @@ public final class SoundPackLoader: @unchecked Sendable {
             candidates.append(executableDir.appendingPathComponent("Klickr_KlickrCore.bundle/Resources/Resources/SoundPacks", isDirectory: true))
         }
 
+        #if DEBUG
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
         candidates.append(cwd.appendingPathComponent("Sources/KlickrCore/Resources/SoundPacks", isDirectory: true))
         candidates.append(cwd.appendingPathComponent("Klickr/Sources/KlickrCore/Resources/SoundPacks", isDirectory: true))
+        #endif
 
         for candidate in candidates {
             let standardized = candidate.standardizedFileURL

@@ -58,6 +58,19 @@ fn escape_exec_start(raw: &str) -> String {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn current_user_in_input_group() -> bool {
+    let Ok(output) = Command::new("id").arg("-nG").output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .any(|g| g == "input")
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn install_service() -> Result<(), String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Failed to resolve current executable path: {e}"))?;
@@ -73,31 +86,34 @@ pub fn install_service() -> Result<(), String> {
         .map_err(|e| format!("Failed to write {}: {e}", unit_path.display()))?;
     println!("Wrote systemd user unit: {}", unit_path.display());
 
-    match run_systemctl(&["--user", "daemon-reload"]) {
-        Ok(()) => {}
-        Err(msg) => {
-            eprintln!("Note: systemctl --user daemon-reload failed: {msg}");
-            eprintln!(
-                "The unit file was written. Inside a graphical/user systemd session, run:\n  systemctl --user daemon-reload && systemctl --user enable --now {UNIT_NAME}"
-            );
-            return Ok(());
-        }
+    if !current_user_in_input_group() {
+        eprintln!(
+            "Warning: current user is not in the 'input' group yet.\n\
+             The service will wait for /dev/input/event* access until you run:\n\
+             \n  sudo usermod -aG input \"$USER\"\n\
+             \nand log out and back in."
+        );
     }
 
-    match run_systemctl(&["--user", "enable", "--now", UNIT_NAME]) {
-        Ok(()) => {
-            println!("Enabled and started {UNIT_NAME}.");
-            println!("Check status with: systemctl --user status {UNIT_NAME}");
-            Ok(())
-        }
-        Err(msg) => {
-            eprintln!("Note: systemctl --user enable --now {UNIT_NAME} failed: {msg}");
-            eprintln!(
-                "The unit file was written. Inside a graphical/user systemd session, run:\n  systemctl --user enable --now {UNIT_NAME}"
-            );
-            Ok(())
-        }
-    }
+    run_systemctl(&["--user", "daemon-reload"]).map_err(|msg| {
+        format!(
+            "Wrote {}, but `systemctl --user daemon-reload` failed: {msg}.\n\
+             Inside a graphical/user systemd session, run:\n  systemctl --user daemon-reload && systemctl --user enable --now {UNIT_NAME}",
+            unit_path.display()
+        )
+    })?;
+
+    run_systemctl(&["--user", "enable", "--now", UNIT_NAME]).map_err(|msg| {
+        format!(
+            "Wrote {}, but `systemctl --user enable --now {UNIT_NAME}` failed: {msg}.\n\
+             Inside a graphical/user systemd session, run:\n  systemctl --user enable --now {UNIT_NAME}",
+            unit_path.display()
+        )
+    })?;
+
+    println!("Enabled and started {UNIT_NAME}.");
+    println!("Check status with: systemctl --user status {UNIT_NAME}");
+    Ok(())
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

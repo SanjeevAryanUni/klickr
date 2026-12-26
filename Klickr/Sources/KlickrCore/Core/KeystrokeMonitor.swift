@@ -196,6 +196,8 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
     private var cachedMicInUse = false
     private var cachedAXPermission = false
     private var cachedIMPermission = false
+    private var lastLocalKeyDownTimestamp: TimeInterval = -1
+    private var lastLocalKeyDownCode: UInt16 = .max
     private var tapErrorMessage: String?
 
     private let lifecycleLock = NSLock()
@@ -236,6 +238,31 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         _ = AXIsProcessTrustedWithOptions(options)
         _ = CGRequestListenEventAccess()
         openAccessibilitySettings()
+    }
+
+    public static func requestAccessibilityPermission() {
+        let options: NSDictionary = [axTrustedCheckOptionPromptKey: true]
+        _ = AXIsProcessTrustedWithOptions(options)
+        openAccessibilitySettings()
+    }
+
+    public static func requestInputMonitoringPermission() {
+        _ = CGRequestListenEventAccess()
+        openInputMonitoringSettings()
+    }
+
+    public static func needsRestartForPermissions(
+        accessibility: Bool,
+        inputMonitoring: Bool,
+        hasActiveTap: Bool
+    ) -> Bool {
+        accessibility && inputMonitoring && !hasActiveTap
+    }
+
+    public var hasActiveTap: Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return eventTap != nil
     }
 
     public static func openAccessibilitySettings() {
@@ -331,6 +358,8 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         stateLock.lock()
         keyStateTracker.reset()
         lastPressTierByKeyCode.removeAll()
+        lastLocalKeyDownTimestamp = -1
+        lastLocalKeyDownCode = .max
         tapErrorMessage = nil
         let lastAX = cachedAXPermission
         let lastIM = cachedIMPermission
@@ -820,11 +849,40 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         processEvent(type: type, keyCode: keyCode, isAutoRepeat: isAutoRepeat, flags: flags, timestamp: timestamp)
     }
 
+    /// Ensures pre-TCC audition still fires when `AppDelegate`'s popover keyDown monitor
+    /// consumes a keystroke to suppress `NSBeep()` before `localMonitor` sees it.
+    public func handleLocalAuditionKeyDown(
+        keyCode: UInt16,
+        isAutoRepeat: Bool,
+        modifierFlags: NSEvent.ModifierFlags,
+        eventTimestamp: TimeInterval
+    ) {
+        guard !hasActiveTap else { return }
+        guard shouldProcessLocalKeyDown(keyCode: keyCode, eventTimestamp: eventTimestamp) else { return }
+        let cgFlags = CGEventFlags(rawValue: UInt64(modifierFlags.rawValue))
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        processEvent(type: .keyDown, keyCode: keyCode, isAutoRepeat: isAutoRepeat, flags: cgFlags, timestamp: timestamp)
+    }
+
+    func shouldProcessLocalKeyDown(keyCode: UInt16, eventTimestamp: TimeInterval) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if eventTimestamp > 0 && lastLocalKeyDownTimestamp == eventTimestamp && lastLocalKeyDownCode == keyCode {
+            return false
+        }
+        lastLocalKeyDownTimestamp = eventTimestamp
+        lastLocalKeyDownCode = keyCode
+        return true
+    }
+
     private func handleNSEvent(_ event: NSEvent) {
         let type: CGEventType
         let isAutoRepeat: Bool
         switch event.type {
         case .keyDown:
+            guard shouldProcessLocalKeyDown(keyCode: event.keyCode, eventTimestamp: event.timestamp) else {
+                return
+            }
             type = .keyDown
             isAutoRepeat = event.isARepeat
         case .keyUp:

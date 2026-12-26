@@ -6,7 +6,7 @@
     irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1 | iex
 
 .EXAMPLE
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Version v2.0.0
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Version v2.1.0
 
 .EXAMPLE
     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Uninstall
@@ -36,17 +36,67 @@ $RunKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $RunValueName = 'Klickr'
 $ConfigPath = Join-Path $env:APPDATA 'Klickr\config.json'
 
+function Send-WmCloseToProcess {
+    param([int]$ProcessId)
+
+    if (-not ('KlickrWin32' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class KlickrWin32 {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    private const uint WM_CLOSE = 0x0010;
+
+    public static void CloseProcessWindows(uint targetPid) {
+        EnumWindows((hWnd, lParam) => {
+            uint pid = 0;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == targetPid) {
+                PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            }
+            return true;
+        }, IntPtr.Zero);
+    }
+}
+'@ -ErrorAction SilentlyContinue | Out-Null
+    }
+
+    if ('KlickrWin32' -as [type]) {
+        [KlickrWin32]::CloseProcessWindows([uint32]$ProcessId)
+    }
+}
+
 function Stop-KlickrProcess {
     $procs = Get-Process -Name 'klickr' -ErrorAction SilentlyContinue
     if ($procs) {
-        Write-Host 'Stopping running Klickr instance...'
-        $procs | Stop-Process -ErrorAction SilentlyContinue
+        Write-Host 'Stopping running Klickr instance gracefully...'
+        foreach ($proc in $procs) {
+            try {
+                [void]$proc.CloseMainWindow()
+            } catch {
+                # Ignore if the process exited or has no main window.
+            }
+            Send-WmCloseToProcess -ProcessId $proc.Id
+        }
+
         for ($i = 0; $i -lt 10; $i++) {
             Start-Sleep -Milliseconds 200
             if (-not (Get-Process -Name 'klickr' -ErrorAction SilentlyContinue)) {
                 return
             }
         }
+
         Get-Process -Name 'klickr' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 200
     }
@@ -212,8 +262,10 @@ function Invoke-Install {
         Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir
         Write-Host ''
         Write-Host 'Klickr is now running in the system tray.'
-        Write-Host '  - Right-click the tray icon to switch sound packs, volume, or tone.'
+        Write-Host '  - Left-click the tray icon to open the Klickr popover (right-click for quick menu).'
+        Write-Host '  - Windows 11 tip: if you do not see the icon, check the "^" tray overflow menu and drag Klickr onto the taskbar.'
         Write-Host '  - Press Ctrl+Shift+M to mute or resume anytime.'
+        Write-Host '  - SmartScreen note: prebuilt releases are unsigned; if SmartScreen prompts on a manual download, choose "More info" -> "Run anyway".'
     } finally {
         if (Test-Path $tempDir) {
             Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue

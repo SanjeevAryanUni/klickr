@@ -446,6 +446,28 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         hardThresholdG = Self.defaultHardThresholdG
     }
 
+    /// Resets audio, feel, and rule preferences to factory defaults while keeping macOS Login Item
+    /// registration untouched.
+    public func resetAllDefaults() {
+        isEnabled = true
+        volume = Self.defaultVolume
+        selectedPackId = Self.defaultPackId
+        velocityMode = .accelerometer
+        resetCalibration()
+        toneBalance = Self.defaultToneBalance
+        releaseEnabled = true
+        releaseVolume = Self.defaultReleaseVolume
+        spatialAudio = true
+        spatialWidth = Self.defaultSpatialWidth
+        reverbMix = Self.defaultReverbMix
+        pitchVariation = true
+        playModifierKeys = true
+        playKeyRepeat = false
+        autoMuteOnMic = true
+        hotkeyEnabled = true
+        excludedBundleIds = []
+    }
+
     public func toggleExclusion(bundleId: String) {
         let trimmed = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -459,25 +481,44 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         excludedBundleIds = Self.normalizeBundleIds(updated)
     }
 
+    static let launchAtLoginApprovalMessage = "Approve Klickr in System Settings → General → Login Items."
+
+    static func nextLaunchAtLoginError(current: String?, isEnabled: Bool, isNotRegistered: Bool, requiresApproval: Bool) -> String? {
+        if isEnabled || isNotRegistered {
+            return nil
+        }
+        if requiresApproval {
+            return launchAtLoginApprovalMessage
+        }
+        return current
+    }
+
     public func syncLaunchAtLoginStatus() {
         guard managesSystemService else { return }
-        let actual = Self.readSystemLaunchAtLogin()
+        let statusIsEnabled: Bool
+        let statusIsNotRegistered: Bool
         let requiresApproval: Bool
         if #available(macOS 13.0, *) {
-            requiresApproval = SMAppService.mainApp.status == .requiresApproval
+            let status = SMAppService.mainApp.status
+            statusIsEnabled = (status == .enabled)
+            statusIsNotRegistered = (status == .notRegistered)
+            requiresApproval = (status == .requiresApproval)
         } else {
+            statusIsEnabled = false
+            statusIsNotRegistered = true
             requiresApproval = false
         }
         let apply: @Sendable () -> Void = { [weak self] in
             guard let self = self else { return }
             self.isSyncingLaunchAtLogin = true
-            self.launchAtLogin = actual
+            self.launchAtLogin = statusIsEnabled
             self.isSyncingLaunchAtLogin = false
-            if actual {
-                self.lastLaunchAtLoginError = nil
-            } else if requiresApproval {
-                self.lastLaunchAtLoginError = "Approve Klickr in System Settings → General → Login Items."
-            }
+            self.lastLaunchAtLoginError = Self.nextLaunchAtLoginError(
+                current: self.lastLaunchAtLoginError,
+                isEnabled: statusIsEnabled,
+                isNotRegistered: statusIsNotRegistered,
+                requiresApproval: requiresApproval
+            )
         }
         if Thread.isMainThread {
             apply()

@@ -1,10 +1,13 @@
 import Foundation
 import AVFoundation
 import AudioToolbox
+import Combine
 import CoreAudio
 
-public final class SoundEngine: @unchecked Sendable {
+public final class SoundEngine: ObservableObject, @unchecked Sendable {
     public static let shared = SoundEngine()
+
+    @Published public private(set) var latestLoadError: String? = nil
 
     private static let voiceCount = 16
     private static let maxBufferDurationSeconds: Double = 10.0
@@ -400,14 +403,20 @@ public final class SoundEngine: @unchecked Sendable {
             guard let self else { return }
             guard let format = targetFormat ?? self.currentCanonicalFormat() else {
                 // Keep lastWorkingPack intact; wait for audio graph recovery if hardware is missing.
+                let errorText = "Audio output device is not ready."
+                var shouldPublish = false
                 self.stateLock.lock()
                 if self.loadGeneration == generation {
-                    self.lastLoadErrorValue = "Audio output device is not ready."
+                    self.lastLoadErrorValue = errorText
+                    shouldPublish = true
                     if self.loadedPack == nil {
                         self.lastWorkingPack = pack
                     }
                 }
                 self.stateLock.unlock()
+                if shouldPublish {
+                    self.publishLoadError(errorText)
+                }
                 self.scheduleEngineRestartIfNeeded(throttled: true)
                 return
             }
@@ -674,11 +683,17 @@ public final class SoundEngine: @unchecked Sendable {
         }
 
         guard !pressBuffers.isEmpty else {
+            let errorText = "Sound pack '\(pack.name)' contains no playable press audio files."
+            var shouldPublish = false
             stateLock.lock()
             if loadGeneration == generation {
-                lastLoadErrorValue = "Sound pack '\(pack.name)' contains no playable press audio files."
+                lastLoadErrorValue = errorText
+                shouldPublish = true
             }
             stateLock.unlock()
+            if shouldPublish {
+                publishLoadError(errorText)
+            }
             return
         }
 
@@ -706,6 +721,16 @@ public final class SoundEngine: @unchecked Sendable {
         lastLoadErrorValue = nil
         roundRobinState.removeAll(keepingCapacity: true)
         stateLock.unlock()
+        publishLoadError(nil)
+    }
+
+    private func publishLoadError(_ message: String?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.latestLoadError != message {
+                self.latestLoadError = message
+            }
+        }
     }
 
     private func isCurrentLoadGeneration(_ generation: UInt64) -> Bool {

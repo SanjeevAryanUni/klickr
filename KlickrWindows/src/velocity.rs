@@ -13,6 +13,23 @@ pub enum VelocityTier {
 }
 
 impl VelocityTier {
+    pub const ALL: [VelocityTier; 4] = [
+        VelocityTier::Soft,
+        VelocityTier::Medium,
+        VelocityTier::Hard,
+        VelocityTier::Slam,
+    ];
+
+    /// 1-based step index (`1..=4`) matching the 4-bar velocity meter.
+    pub fn index(self) -> usize {
+        match self {
+            VelocityTier::Soft => 1,
+            VelocityTier::Medium => 2,
+            VelocityTier::Hard => 3,
+            VelocityTier::Slam => 4,
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             VelocityTier::Soft => "Soft",
@@ -294,5 +311,14 @@ mod tests {
         assert_eq!(compute_gain(0.8, VelocityTier::Medium, 0.8, 0.0, true), 0.0);
         assert!(compute_gain(0.05, VelocityTier::Soft, 0.42, 1.0, false) < 0.05);
         assert!(compute_gain(1.0, VelocityTier::Slam, 1.05, 1.0, false) > 0.99);
+    }
+
+    #[test]
+    fn velocity_tier_indices_and_all_order_match() {
+        assert_eq!(VelocityTier::ALL.len(), 4);
+        assert_eq!(VelocityTier::Soft.index(), 1);
+        assert_eq!(VelocityTier::Medium.index(), 2);
+        assert_eq!(VelocityTier::Hard.index(), 3);
+        assert_eq!(VelocityTier::Slam.index(), 4);
     }
 }

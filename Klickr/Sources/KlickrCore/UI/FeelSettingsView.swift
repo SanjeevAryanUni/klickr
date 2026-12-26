@@ -3,6 +3,7 @@ import SwiftUI
 public struct FeelSettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var accelerometer = AccelerometerReader.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var recalibratedFlash = false
     @State private var flashWorkItem: DispatchWorkItem?
@@ -61,7 +62,7 @@ public struct FeelSettingsView: View {
     // MARK: - Honest Sensor Status Card
 
     private var sensorStatusCard: some View {
-        SettingsCard(title: "ACCELEROMETER STATUS") {
+        SettingsCard(title: settings.velocityMode == .accelerometer ? "ACCELEROMETER STATUS" : "VELOCITY STATUS") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Circle()
@@ -115,36 +116,85 @@ public struct FeelSettingsView: View {
 
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(liveMeterColor)
-                        .frame(width: w > 0 ? max(2, w * fraction) : 0)
-                        .animation(.easeOut(duration: 0.08), value: fraction)
+                        .frame(width: (w > 0 && fraction > 0.001) ? w * fraction : 0)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: fraction)
 
                     // Threshold tick marks
-                    thresholdTick(x: w * softPos, color: .blue)
-                    thresholdTick(x: w * medPos, color: .green)
-                    thresholdTick(x: w * hardPos, color: .orange)
+                    thresholdTick(x: min(max(0, w - 1.5), w * softPos), color: .blue)
+                    thresholdTick(x: min(max(0, w - 1.5), w * medPos), color: Color.klickrSuccessText)
+                    thresholdTick(x: min(max(0, w - 1.5), w * hardPos), color: Color.klickrWarningText)
                 }
             }
             .frame(height: 8)
             .accessibilityLabel("Live impact force meter")
             .accessibilityValue(String(format: "%.3f g", safeDelta))
 
-            HStack {
-                Text("0g")
-                Spacer()
-                Text("S \(formatG(settings.softThresholdG))")
-                    .foregroundStyle(.blue)
-                Spacer()
-                Text("M \(formatG(settings.mediumThresholdG))")
-                    .foregroundStyle(.green)
-                Spacer()
-                Text("H \(formatG(settings.hardThresholdG))")
-                    .foregroundStyle(.orange)
-                Spacer()
-                Text(formatG(maxG))
+            GeometryReader { geo in
+                let w = max(0, geo.size.width)
+                let labelXs = Self.alignedThresholdLabelXPositions(
+                    width: w,
+                    softPos: softPos,
+                    medPos: medPos,
+                    hardPos: hardPos
+                )
+                ZStack(alignment: .leading) {
+                    Text("0g")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text("S")
+                        .foregroundStyle(.blue)
+                        .position(x: labelXs.soft, y: 6.5)
+                        .help("Soft threshold: \(formatG(settings.softThresholdG))")
+
+                    Text("M")
+                        .foregroundStyle(Color.klickrSuccessText)
+                        .position(x: labelXs.medium, y: 6.5)
+                        .help("Medium threshold: \(formatG(settings.mediumThresholdG))")
+
+                    Text("H")
+                        .foregroundStyle(Color.klickrWarningText)
+                        .position(x: labelXs.hard, y: 6.5)
+                        .help("Hard threshold: \(formatG(settings.hardThresholdG))")
+
+                    Text(formatG(maxG))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
             }
-            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+            .frame(height: 13)
+            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
             .foregroundStyle(.secondary)
         }
+    }
+
+    static func alignedThresholdLabelXPositions(
+        width: CGFloat,
+        softPos: Double,
+        medPos: Double,
+        hardPos: Double,
+        minEdgePadding: CGFloat = 24,
+        trailingPadding: CGFloat = 38,
+        minSpacing: CGFloat = 14
+    ) -> (soft: CGFloat, medium: CGFloat, hard: CGFloat) {
+        let low = min(width * 0.5, minEdgePadding)
+        let high = max(low, width - trailingPadding)
+        var s = min(max(width * CGFloat(softPos), low), high)
+        var m = min(max(width * CGFloat(medPos), low), high)
+        var h = min(max(width * CGFloat(hardPos), low), high)
+
+        if m < s + minSpacing {
+            m = min(high, s + minSpacing)
+        }
+        if h < m + minSpacing {
+            h = min(high, m + minSpacing)
+        }
+        // Pull left if hard hit the trailing boundary.
+        if h - m < minSpacing {
+            m = max(low, h - minSpacing)
+        }
+        if m - s < minSpacing {
+            s = max(low, m - minSpacing)
+        }
+        return (s, m, h)
     }
 
     private func thresholdTick(x: CGFloat, color: Color) -> some View {
@@ -278,7 +328,7 @@ public struct FeelSettingsView: View {
                 .padding(.top, 2)
             }
             .disabled(!isAccelMode)
-            .opacity(isAccelMode ? 1.0 : 0.52)
+            .opacity(isAccelMode ? 1.0 : 0.65)
         }
     }
 
@@ -458,7 +508,7 @@ struct SettingsCard<Content: View>: View {
                 Spacer()
                 if let trailing {
                     Text(trailing)
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.system(size: 9.5, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
             }

@@ -6,6 +6,8 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PACKAGE_DIR="$ROOT_DIR/Klickr"
 BUILD_DIR="$PACKAGE_DIR/.build/release"
 APP_DIR="$ROOT_DIR/Klickr.app"
+APP_VERSION="${APP_VERSION:-2.1.0}"
+APP_BUILD="${APP_BUILD:-3}"
 INSTALL=false
 LAUNCH=false
 
@@ -20,6 +22,8 @@ Options:
   -h, --help    Show this help message.
 
 Environment:
+  APP_VERSION   CFBundleShortVersionString (default: 2.1.0).
+  APP_BUILD     CFBundleVersion (default: 3).
   SIGN_IDENTITY Override code-signing identity (hash, name, or "-" for ad-hoc).
                 Defaults to the first valid "Apple Development" identity if
                 available so macOS TCC permissions persist across rebuilds,
@@ -53,7 +57,16 @@ if [[ "$INSTALL" == true && "$LAUNCH_ON_INSTALL" == true ]]; then
     LAUNCH=true
 fi
 
-echo "Building Klickr (Release)..."
+if [[ ! "$APP_VERSION" =~ ^[0-9A-Za-z._-]+$ ]]; then
+    echo "Invalid APP_VERSION: $APP_VERSION" >&2
+    exit 1
+fi
+if [[ ! "$APP_BUILD" =~ ^[0-9A-Za-z._-]+$ ]]; then
+    echo "Invalid APP_BUILD: $APP_BUILD" >&2
+    exit 1
+fi
+
+echo "Building Klickr v${APP_VERSION} (build ${APP_BUILD}, Release)..."
 (cd "$PACKAGE_DIR" && swift build -c release)
 
 ICON_PATH="$PACKAGE_DIR/AppIcon.icns"
@@ -92,7 +105,7 @@ for doc in CREDITS.md LICENSE; do
     fi
 done
 
-cat <<'PLIST' > "$STAGING_APP/Contents/Info.plist"
+cat <<PLIST > "$STAGING_APP/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -108,9 +121,9 @@ cat <<'PLIST' > "$STAGING_APP/Contents/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>${APP_BUILD}</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
@@ -141,7 +154,7 @@ if [[ -n "${SIGN_IDENTITY:-}" ]]; then
     echo "Code-signing Klickr.app ($SIGN_LABEL)..."
     SIGN_ARGS=(--force --deep --sign "$RESOLVED_IDENTITY")
     if [[ "$USE_HARDENED_RUNTIME" == true ]]; then
-        SIGN_ARGS+=(--options runtime)
+        SIGN_ARGS+=(--options runtime --timestamp)
     fi
     codesign "${SIGN_ARGS[@]}" "$STAGING_APP"
 else
@@ -186,7 +199,16 @@ if [[ "$INSTALL" == true ]]; then
     DEST_TMP="/Applications/.Klickr.app.staging.$$"
     echo "Installing to $DEST_APP..."
 
-    # Stop any running Klickr instance before swapping the bundle.
+    # Stage and verify the replacement bundle BEFORE stopping the running app.
+    rm -rf "$DEST_TMP"
+    ditto "$APP_DIR" "$DEST_TMP"
+    xattr -dr com.apple.quarantine "$DEST_TMP" 2>/dev/null || true
+    if ! codesign --verify --deep --strict "$DEST_TMP"; then
+        rm -rf "$DEST_TMP"
+        exit 1
+    fi
+
+    # Stop any running Klickr instance before swapping the verified bundle.
     if pgrep -x Klickr >/dev/null 2>&1; then
         pkill -x Klickr || true
         for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -195,8 +217,6 @@ if [[ "$INSTALL" == true ]]; then
         done
     fi
 
-    rm -rf "$DEST_TMP"
-    ditto "$APP_DIR" "$DEST_TMP"
     if [[ -d "$DEST_APP" ]]; then
         DEST_OLD="/Applications/.Klickr.app.old.$$"
         mv "$DEST_APP" "$DEST_OLD"
@@ -211,7 +231,6 @@ if [[ "$INSTALL" == true ]]; then
         mv "$DEST_TMP" "$DEST_APP"
     fi
 
-    xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
     codesign --verify --deep --strict "$DEST_APP"
     echo "Installed and verified: $DEST_APP"
 

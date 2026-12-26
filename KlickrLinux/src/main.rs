@@ -10,22 +10,24 @@ mod mic_parse;
 mod pack_lookup;
 mod service;
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(target_os = "linux")]
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 #[cfg(target_os = "linux")]
 use std::thread;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
+use std::time::SystemTime;
 
 use klickr::config::{config_file_path, AppConfig};
 #[cfg(target_os = "linux")]
 use klickr::dsp::{LoadedPack, Mixer};
 use klickr::velocity::VelocityMode;
 
-const VERSION: &str = "2.0.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TONE_THOCK: f64 = -0.6;
 const TONE_NEUTRAL: f64 = 0.0;
 const TONE_CLACK: f64 = 0.6;
@@ -51,10 +53,32 @@ impl AppStatus {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn read_config_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn merge_enabled_with_disk_config(
+    path: &Path,
+    fallback: &AppConfig,
+    target_enabled: bool,
+) -> AppConfig {
+    let mut cfg = if path.is_file() {
+        AppConfig::load_from_path(path)
+    } else {
+        fallback.clone()
+    };
+    cfg.is_enabled = target_enabled;
+    cfg.sanitized()
+}
+
 #[cfg(target_os = "linux")]
 pub struct AppState {
     pub mixer: Arc<Mixer>,
     config: RwLock<AppConfig>,
+    config_path: PathBuf,
+    config_mtime: Mutex<Option<SystemTime>>,
     status: AtomicU8,
     mic_active: Arc<AtomicBool>,
     start_instant: Instant,
@@ -63,16 +87,22 @@ pub struct AppState {
 #[cfg(target_os = "linux")]
 impl AppState {
     pub fn new(initial_config: AppConfig) -> Self {
+        let config_path = config_file_path();
+        let initial_mtime = read_config_mtime(&config_path);
+        let clean = initial_config.sanitized();
         let mixer = Arc::new(Mixer::new());
-        mixer.set_tone_balance(initial_config.tone_balance);
-        let initial_status = if initial_config.is_enabled {
+        mixer.set_tone_balance(clean.tone_balance);
+        mixer.set_reverb_mix(clean.reverb_mix);
+        let initial_status = if clean.is_enabled {
             AppStatus::Active
         } else {
             AppStatus::Muted
         };
         Self {
             mixer,
-            config: RwLock::new(initial_config),
+            config: RwLock::new(clean),
+            config_path,
+            config_mtime: Mutex::new(initial_mtime),
             status: AtomicU8::new(initial_status as u8),
             mic_active: Arc::new(AtomicBool::new(false)),
             start_instant: Instant::now(),
@@ -90,13 +120,84 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    fn apply_loaded_pack_if_changed(&self, prev_pack_id: &str, next_pack_id: &str) {
+        if prev_pack_id == next_pack_id {
+            return;
+        }
+        let packs = pack_lookup::load_all_packs();
+        let selected = packs
+            .iter()
+            .find(|p| p.id == next_pack_id)
+            .or_else(|| packs.first());
+        if let Some(pack) = selected {
+            if let Some(loaded) = LoadedPack::from_pack(pack) {
+                self.mixer.set_pack(Arc::new(loaded));
+                eprintln!("[klickr] Switched pack: {} ({})", pack.name, pack.id);
+            } else {
+                eprintln!("[klickr] Warning: failed to decode sound pack '{}'", pack.id);
+            }
+        }
+    }
+
     pub fn update_config(&self, next: AppConfig) {
         let clean = next.sanitized();
+        let prev_pack_id = self.config_snapshot().selected_pack_id;
         self.mixer.set_tone_balance(clean.tone_balance);
+        self.mixer.set_reverb_mix(clean.reverb_mix);
+        self.apply_loaded_pack_if_changed(&prev_pack_id, &clean.selected_pack_id);
         if let Ok(mut guard) = self.config.write() {
             *guard = clean.clone();
         }
-        let _ = clean.save_to_path(&config_file_path());
+        let _ = clean.save_to_path(&self.config_path);
+        if let Ok(mut mtime_guard) = self.config_mtime.lock() {
+            *mtime_guard = read_config_mtime(&self.config_path);
+        }
+    }
+
+    /// Re-reads `config.json` from disk before applying a hotkey mute toggle so
+    /// concurrent CLI edits (`--pack`, `--volume`, etc.) are never clobbered.
+    pub fn toggle_enabled_from_disk(&self, target_enabled: bool) -> AppConfig {
+        let current = self.config_snapshot();
+        let merged = merge_enabled_with_disk_config(&self.config_path, &current, target_enabled);
+        self.update_config(merged.clone());
+        merged
+    }
+
+    /// Reloads `config.json` when its mtime changes on disk (e.g. after CLI updates).
+    pub fn reload_config_if_changed(&self) -> bool {
+        let Some(disk_mtime) = read_config_mtime(&self.config_path) else {
+            return false;
+        };
+        let changed = self
+            .config_mtime
+            .lock()
+            .map(|g| *g != Some(disk_mtime))
+            .unwrap_or(false);
+        if !changed {
+            return false;
+        }
+
+        let prev = self.config_snapshot();
+        let next = AppConfig::load_from_path(&self.config_path);
+        self.mixer.set_tone_balance(next.tone_balance);
+        self.mixer.set_reverb_mix(next.reverb_mix);
+        self.apply_loaded_pack_if_changed(&prev.selected_pack_id, &next.selected_pack_id);
+
+        if let Ok(mut guard) = self.config.write() {
+            *guard = next.clone();
+        }
+        if let Ok(mut mtime_guard) = self.config_mtime.lock() {
+            *mtime_guard = Some(disk_mtime);
+        }
+
+        if !next.is_enabled {
+            self.set_status(AppStatus::Muted);
+        } else if next.auto_mute_on_mic && self.is_mic_active() {
+            self.set_status(AppStatus::MicActive);
+        } else {
+            self.set_status(AppStatus::Active);
+        }
+        true
     }
 
     pub fn current_status(&self) -> AppStatus {
@@ -483,6 +584,7 @@ fn run_test(cfg: &AppConfig) -> ExitCode {
 
     let mixer = Arc::new(Mixer::new());
     mixer.set_tone_balance(cfg.tone_balance);
+    mixer.set_reverb_mix(cfg.reverb_mix);
     let mut audio_out = audio::AudioOutput::start(Arc::clone(&mixer));
     // Give PipeWire/ALSA a moment to open the default output stream before triggering.
     thread::sleep(Duration::from_millis(120));
@@ -625,8 +727,19 @@ fn run_daemon(initial_cfg: AppConfig) -> ExitCode {
     );
 
     eprintln!("[klickr] Running in foreground (press Ctrl+C to quit).");
+    let mut tick = 0u32;
     while running.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(100));
+        tick = tick.wrapping_add(1);
+        if tick % 10 == 0 && state.reload_config_if_changed() {
+            let updated = state.config_snapshot();
+            eprintln!(
+                "[klickr] Reloaded config (pack={}, volume={}%, tone={:.2})",
+                updated.selected_pack_id,
+                (updated.volume * 100.0).round() as u32,
+                updated.tone_balance
+            );
+        }
     }
 
     eprintln!("[klickr] Shutting down...");
@@ -694,5 +807,34 @@ mod tests {
         assert!(parse_args(&s(&["--mic-mute", "maybe"])).is_err());
         assert!(parse_args(&s(&["--pack"])).is_err());
         assert!(parse_args(&s(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn hotkey_toggle_preserves_concurrent_disk_config_edits() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("klickr_linux_merge_{nanos}"));
+        let cfg_path = dir.join("config.json");
+
+        let in_memory = AppConfig::default();
+        let mut on_disk = AppConfig::default();
+        on_disk.selected_pack_id = "topre".to_string();
+        on_disk.volume = 0.42;
+        on_disk.tone_balance = -0.6;
+        on_disk.reverb_mix = 0.15;
+        on_disk.save_to_path(&cfg_path).expect("save disk config");
+
+        assert!(read_config_mtime(&cfg_path).is_some());
+
+        let merged = merge_enabled_with_disk_config(&cfg_path, &in_memory, false);
+        assert!(!merged.is_enabled);
+        assert_eq!(merged.selected_pack_id, "topre");
+        assert!((merged.volume - 0.42).abs() < 1e-6);
+        assert!((merged.tone_balance - (-0.6)).abs() < 1e-6);
+        assert!((merged.reverb_mix - 0.15).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

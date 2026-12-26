@@ -125,4 +125,62 @@ final class PopoverKeyHandlingTests: XCTestCase {
             )
         }
     }
+
+    @MainActor
+    func testInteractiveAccessibilityRolesIncludePlainSwiftUIControls() {
+        XCTAssertTrue(AppDelegate.isInteractiveAccessibilityRole(.button))
+        XCTAssertTrue(AppDelegate.isInteractiveAccessibilityRole(.checkBox))
+        XCTAssertTrue(AppDelegate.isInteractiveAccessibilityRole(.slider))
+        XCTAssertTrue(AppDelegate.isInteractiveAccessibilityRole(.popUpButton))
+        XCTAssertTrue(AppDelegate.isInteractiveAccessibilityRole(NSAccessibility.Role(rawValue: "AXSwitch")))
+        XCTAssertTrue(AppDelegate.isInteractiveAccessibilityRole(NSAccessibility.Role(rawValue: "AXTab")))
+        XCTAssertFalse(AppDelegate.isInteractiveAccessibilityRole(.staticText))
+        XCTAssertFalse(AppDelegate.isInteractiveAccessibilityRole(.group))
+        XCTAssertFalse(AppDelegate.isInteractiveAccessibilityRole(nil))
+    }
+
+    func testThresholdLabelPositionsTrackTicksAndAvoidOverlap() {
+        let normal = FeelSettingsView.alignedThresholdLabelXPositions(
+            width: 300,
+            softPos: 0.15,
+            medPos: 0.40,
+            hardPos: 0.70
+        )
+        XCTAssertEqual(normal.soft, 45, accuracy: 0.1)
+        XCTAssertEqual(normal.medium, 120, accuracy: 0.1)
+        XCTAssertEqual(normal.hard, 210, accuracy: 0.1)
+
+        // Cramped near trailing edge stays ordered and inside bounds.
+        let cramped = FeelSettingsView.alignedThresholdLabelXPositions(
+            width: 300,
+            softPos: 0.90,
+            medPos: 0.92,
+            hardPos: 0.95
+        )
+        XCTAssertLessThanOrEqual(cramped.hard, 262.1)
+        XCTAssertGreaterThanOrEqual(cramped.medium - cramped.soft, 14)
+        XCTAssertGreaterThanOrEqual(cramped.hard - cramped.medium, 14)
+    }
+
+    func testVintageFilterIncludesSkcmBlueAlps() {
+        let alps = SoundPack(
+            id: "skcm-blue-alps",
+            name: "SKCM Blue Alps",
+            type: "Clicky",
+            description: "Vintage tactile click-leaf switch prized for woody crispness.",
+            author: "Test",
+            keyGroups: ["alpha"]
+        )
+        let linear = SoundPack(
+            id: "gateron-ink-black",
+            name: "Gateron Ink Black",
+            type: "Linear",
+            description: "Smooth deep linear switch.",
+            author: "Test",
+            keyGroups: ["alpha"]
+        )
+        XCTAssertTrue(PackFilterCategory.vintage.matches(alps))
+        XCTAssertTrue(PackFilterCategory.clicky.matches(alps))
+        XCTAssertFalse(PackFilterCategory.vintage.matches(linear))
+    }
 }

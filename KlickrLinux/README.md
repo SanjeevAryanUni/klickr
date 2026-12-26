@@ -73,7 +73,7 @@ Run in the foreground (press `Ctrl+Shift+M` to toggle mute, `Ctrl+C` to quit):
 klickr
 ```
 
-Configure settings (persisted atomically to `~/.config/klickr/config.json`):
+Configure settings (persisted atomically to `${XDG_CONFIG_HOME:-~/.config}/klickr/config.json` and live-reloaded by a running daemon within ~1s):
 
 ```bash
 klickr --list-packs
@@ -118,7 +118,7 @@ Built-in Schema v2 packs are searched in order:
 1. `<exe_dir>/SoundPacks`
 2. `<exe_dir>/../share/klickr/SoundPacks`
 3. `/usr/share/klickr/SoundPacks`
-4. `$XDG_DATA_HOME/klickr/SoundPacks` (fallback: `~/.local/share/klickr/SoundPacks`)
+4. `$XDG_DATA_HOME/klickr/SoundPacks` (and `~/.local/share/klickr/SoundPacks` fallback even when `XDG_DATA_HOME` is customized)
 5. Development repo paths (`../Klickr/Sources/KlickrCore/Resources/SoundPacks`, etc.)
 
 Custom packs are merged from `~/.config/klickr/SoundPacks` (validated with the same strict Schema v2 and symlink-safety checks as macOS and Windows).

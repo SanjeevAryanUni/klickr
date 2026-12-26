@@ -30,12 +30,33 @@ public final class PopoverNavigationState: ObservableObject {
     }
 }
 
+extension Color {
+    /// Accessible amber/orange text with strong contrast in both light and dark appearances.
+    static let klickrWarningText = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 1.0, green: 0.70, blue: 0.25, alpha: 1.0)
+            : NSColor(srgbRed: 0.72, green: 0.34, blue: 0.0, alpha: 1.0)
+    })
+
+    /// Accessible green text with strong contrast in both light and dark appearances.
+    static let klickrSuccessText = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.30, green: 0.85, blue: 0.39, alpha: 1.0)
+            : NSColor(srgbRed: 0.07, green: 0.49, blue: 0.19, alpha: 1.0)
+    })
+}
+
 public struct PopoverView: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var monitor = KeystrokeMonitor.shared
     @ObservedObject private var packLibrary = PackLibrary.shared
+    @ObservedObject private var soundEngine = SoundEngine.shared
+    @ObservedObject private var globalHotkey = GlobalHotkey.shared
     @ObservedObject private var navigation: PopoverNavigationState
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var tabNamespace
     @State private var lastNonZeroVolume: Double = 0.80
     @State private var volumeZeroHint: String?
@@ -115,7 +136,7 @@ public struct PopoverView: View {
                         .foregroundStyle(.primary)
 
                     Text("v\(shortVersionString)")
-                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .padding(.horizontal, 4.5)
                         .padding(.vertical, 1)
                         .background(Color.secondary.opacity(0.14), in: Capsule())
@@ -167,6 +188,33 @@ public struct PopoverView: View {
 
     @ViewBuilder
     private var statusBanner: some View {
+        VStack(spacing: 6) {
+            primaryStatusBanner
+
+            if let loadError = soundEngine.latestLoadError, !loadError.isEmpty {
+                statusPill(
+                    color: .red,
+                    symbol: "exclamationmark.triangle.fill",
+                    symbolSize: 9.5,
+                    text: loadError
+                )
+            }
+
+            if settings.hotkeyEnabled,
+               let hotkeyError = globalHotkey.registrationError,
+               !hotkeyError.isEmpty {
+                statusPill(
+                    color: .orange,
+                    symbol: "keyboard",
+                    symbolSize: 9.5,
+                    text: hotkeyError
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var primaryStatusBanner: some View {
         let effectiveStatus: MonitorStatus = settings.isEnabled ? monitor.status : .disabled
 
         switch effectiveStatus {
@@ -236,14 +284,19 @@ public struct PopoverView: View {
     }
 
     private func statusPill(color: Color, symbol: String, symbolSize: CGFloat, text: String) -> some View {
-        HStack(spacing: 6) {
+        let textColor: Color = {
+            if color == .green { return Color.primary.opacity(0.88) }
+            if color == .orange { return Color.klickrWarningText }
+            return color
+        }()
+        return HStack(spacing: 6) {
             Image(systemName: symbol)
                 .font(.system(size: symbolSize, weight: .semibold))
-                .foregroundStyle(color)
+                .foregroundStyle(color == .orange ? Color.klickrWarningText : color)
 
             Text(text)
                 .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(color == .green ? Color.primary.opacity(0.88) : color)
+                .foregroundStyle(textColor)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
@@ -256,17 +309,23 @@ public struct PopoverView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(color.opacity(0.24), lineWidth: 0.75)
         )
+        .help(text)
     }
 
     private func permissionCard(accessibilityGranted: Bool, inputMonitoringGranted: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let needsRestart = KeystrokeMonitor.needsRestartForPermissions(
+            accessibility: accessibilityGranted,
+            inputMonitoring: inputMonitoringGranted,
+            hasActiveTap: monitor.hasActiveTap
+        )
+        return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
+                Image(systemName: needsRestart ? "arrow.clockwise.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                Text("Permissions Needed for Global Typing")
+                    .foregroundStyle(Color.klickrWarningText)
+                Text(needsRestart ? "Restart Required to Finish Setup" : "Permissions Needed for Global Typing")
                     .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Color.klickrWarningText)
                 Spacer()
                 Button {
                     KeystrokeMonitor.shared.refreshPermissionsAndStatus()
@@ -285,14 +344,40 @@ public struct PopoverView: View {
                     title: "Accessibility",
                     granted: accessibilityGranted,
                     actionTitle: "Open",
-                    action: { KeystrokeMonitor.openAccessibilitySettings() }
+                    action: { KeystrokeMonitor.requestAccessibilityPermission() }
                 )
                 permissionRow(
                     title: "Input Monitoring",
                     granted: inputMonitoringGranted,
                     actionTitle: "Open",
-                    action: { KeystrokeMonitor.openInputMonitoringSettings() }
+                    action: { KeystrokeMonitor.requestInputMonitoringPermission() }
                 )
+            }
+
+            if needsRestart {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("macOS has granted both permissions. Quit and reopen Klickr to attach global keystroke listening.")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Button {
+                        AppDelegate.relaunchApp()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("Quit & Reopen Klickr")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(.orange)
+                    .accessibilityLabel("Quit and reopen Klickr to activate permissions")
+                }
+                .padding(.top, 2)
             }
         }
         .padding(9)
@@ -307,15 +392,15 @@ public struct PopoverView: View {
         HStack(spacing: 6) {
             Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                 .font(.system(size: 10.5))
-                .foregroundStyle(granted ? .green : .orange)
+                .foregroundStyle(granted ? Color.klickrSuccessText : Color.klickrWarningText)
 
             Text(title)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.primary)
 
             Text(granted ? "Granted" : "Required")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(granted ? .green : .orange)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(granted ? Color.klickrSuccessText : Color.klickrWarningText)
 
             Spacer()
 
@@ -324,7 +409,7 @@ public struct PopoverView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
                     .tint(.orange)
-                    .accessibilityLabel("Open \(title) settings")
+                    .accessibilityLabel("Request and open \(title) settings")
             }
         }
     }
@@ -336,8 +421,12 @@ public struct PopoverView: View {
             ForEach(PopoverTab.allCases) { tab in
                 let isSelected = navigation.selectedTab == tab
                 Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                    if reduceMotion {
                         navigation.selectedTab = tab
+                    } else {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                            navigation.selectedTab = tab
+                        }
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -359,11 +448,13 @@ public struct PopoverView: View {
                     .foregroundStyle(isSelected ? Color.primary : Color.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("\(tab.rawValue) tab")
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
         .padding(3)
         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .accessibilityElement(children: .contain)
     }
 
     // MARK: - Tab 1: Play
@@ -397,7 +488,7 @@ public struct PopoverView: View {
                     } label: {
                         Image(systemName: volumeSymbolName)
                             .font(.system(size: 11))
-                            .foregroundStyle(settings.volume <= 0.001 ? .orange : .secondary)
+                            .foregroundStyle(settings.volume <= 0.001 ? Color.klickrWarningText : .secondary)
                             .frame(width: 16)
                     }
                     .buttonStyle(.plain)
@@ -413,7 +504,7 @@ public struct PopoverView: View {
 
                     Text(volumeDisplayLabel)
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(settings.volume <= 0.001 ? .orange : .secondary)
+                        .foregroundStyle(settings.volume <= 0.001 ? Color.klickrWarningText : .secondary)
                 }
 
                 Slider(value: $settings.volume, in: 0.0...1.0)
@@ -450,7 +541,7 @@ public struct PopoverView: View {
                             SoundEngine.shared.applyMixSettings(settings.snapshot())
                         } label: {
                             Image(systemName: "arrow.counterclockwise")
-                                .font(.system(size: 8.5, weight: .semibold))
+                                .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
@@ -465,6 +556,8 @@ public struct PopoverView: View {
                         .toggleStyle(.switch)
                         .controlSize(.mini)
                         .fixedSize()
+                        .accessibilityLabel("Upstroke release sounds")
+                        .accessibilityValue(settings.releaseEnabled ? "Enabled" : "Disabled")
 
                     Slider(value: $settings.releaseVolume, in: 0.0...1.0)
                         .controlSize(.small)
@@ -474,9 +567,9 @@ public struct PopoverView: View {
                         .accessibilityValue("\(Int((settings.releaseVolume * 100).rounded())) percent")
 
                     Text("\(Int((settings.releaseVolume * 100).rounded()))%")
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)
-                        .frame(width: 30, alignment: .trailing)
+                        .frame(width: 34, alignment: .trailing)
                         .opacity(settings.releaseEnabled ? 1.0 : 0.4)
                 }
             }
@@ -484,11 +577,11 @@ public struct PopoverView: View {
             if let hint = volumeZeroHint {
                 HStack(spacing: 4) {
                     Image(systemName: "speaker.slash")
-                        .font(.system(size: 9))
+                        .font(.system(size: 9.5))
                     Text("\(hint) — raise Master Volume to hear playback.")
                         .font(.system(size: 9.5, weight: .medium))
                 }
-                .foregroundStyle(.orange)
+                .foregroundStyle(Color.klickrWarningText)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -571,6 +664,6 @@ public struct PopoverView: View {
     }
 
     private var shortVersionString: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
     }
 }

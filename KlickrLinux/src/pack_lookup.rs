@@ -28,6 +28,16 @@ pub fn built_in_pack_candidates(
     if let Some(xdg_dir) = resolve_xdg_data_dir(xdg_data_home, home) {
         candidates.push(xdg_dir.join("klickr").join("SoundPacks"));
     }
+    if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        let local_share_packs = PathBuf::from(home_dir)
+            .join(".local")
+            .join("share")
+            .join("klickr")
+            .join("SoundPacks");
+        if !candidates.contains(&local_share_packs) {
+            candidates.push(local_share_packs);
+        }
+    }
 
     // Development repo layouts (running from `KlickrLinux/`, repo root, or `target/{debug,release}`).
     if let Some(dir) = exe_dir {
@@ -142,7 +152,25 @@ mod tests {
         );
         assert_eq!(list[2], PathBuf::from("/usr/share/klickr/SoundPacks"));
         assert_eq!(list[3], PathBuf::from("/custom/data/klickr/SoundPacks"));
-        assert!(list[4].ends_with("Klickr/Sources/KlickrCore/Resources/SoundPacks"));
+        assert_eq!(
+            list[4],
+            PathBuf::from("/home/tester/.local/share/klickr/SoundPacks")
+        );
+        assert!(list[5].ends_with("Klickr/Sources/KlickrCore/Resources/SoundPacks"));
+    }
+
+    #[test]
+    fn custom_xdg_data_home_keeps_local_share_fallback() {
+        let list = built_in_pack_candidates(None, Some("/var/xdg-data"), Some("/home/tester"));
+        let xdg_pos = list
+            .iter()
+            .position(|p| p == &PathBuf::from("/var/xdg-data/klickr/SoundPacks"))
+            .expect("custom XDG_DATA_HOME candidate missing");
+        let fallback_pos = list
+            .iter()
+            .position(|p| p == &PathBuf::from("/home/tester/.local/share/klickr/SoundPacks"))
+            .expect("~/.local/share fallback missing");
+        assert!(xdg_pos < fallback_pos);
     }
 
     #[test]

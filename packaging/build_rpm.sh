@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-RAW_VERSION="${VERSION:-2.0.0}"
+RAW_VERSION="${VERSION:-2.1.0}"
 BIN_PATH="$ROOT_DIR/KlickrLinux/target/release/klickr"
 PACKS_DIR="$ROOT_DIR/Klickr/Sources/KlickrCore/Resources/SoundPacks"
 OUT_DIR="$ROOT_DIR/dist"
@@ -15,8 +15,9 @@ usage() {
 Usage: ./packaging/build_rpm.sh [--version <ver>] [--bin <path>] [--out-dir <dir>]
 
 Options:
-  --version <ver>   Package version (default: 2.0.0; leading "v" stripped,
-                    pre-release "-" converted to "~" for RPM compatibility).
+  --version <ver>   Package version (default: 2.1.0; leading "v" stripped,
+                    pre-release "-" converted to "~" in RPM metadata and "."
+                    in the emitted asset filename for GitHub Releases parity).
   --bin <path>      Path to compiled Linux x86_64 klickr binary
                     (default: KlickrLinux/target/release/klickr).
   --out-dir <dir>   Output directory for the generated RPM (default: dist).
@@ -162,7 +163,7 @@ echo "  3. Optional auto-start: klickr --install-service"
 %doc /usr/share/doc/klickr/README.md
 
 %changelog
-* Fri Dec 25 2026 Klickr Contributors - ${RPM_VERSION}-1
+* Sat Dec 26 2026 Klickr Contributors - ${RPM_VERSION}-1
 - Package Klickr Linux x86_64 binary and shared Schema v2 sound packs.
 EOF
 
@@ -179,7 +180,10 @@ if [[ ! -f "$BUILT_RPM" ]]; then
     exit 1
 fi
 
+# GitHub Releases normalizes '~' to '.' in uploaded asset filenames; match that
+# normalization at emit time so SHA256SUMS.txt and install.sh agree on pre-releases.
+ASSET_VERSION="${RPM_VERSION//\~/.}"
 mkdir -p "$OUT_DIR"
-DEST_RPM="${OUT_DIR}/klickr-${RPM_VERSION}-1.x86_64.rpm"
+DEST_RPM="${OUT_DIR}/klickr-${ASSET_VERSION}-1.x86_64.rpm"
 cp "$BUILT_RPM" "$DEST_RPM"
 echo "Built RPM: ${DEST_RPM}"

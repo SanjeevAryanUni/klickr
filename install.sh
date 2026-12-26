@@ -5,6 +5,14 @@ REPO="SanjeevAryanUni/klickr"
 MODE="install"
 RAW_VERSION=""
 TMP_DIR=""
+LINUX_ROLLBACK_ACTIVE=false
+LINUX_SERVICE_WAS_ACTIVE=false
+LINUX_DEST_BIN=""
+LINUX_BACKUP_BIN=""
+LINUX_STAGING_BIN=""
+LINUX_DEST_PACKS=""
+LINUX_BACKUP_PACKS=""
+LINUX_STAGING_PACKS=""
 
 usage() {
     cat <<'EOF'
@@ -14,18 +22,53 @@ Usage:
   install.sh [--version <tag>] [--uninstall] [-h|--help]
 
 Options:
-  --version <tag>   Install a specific release tag (e.g., v2.0.0 or 2.0.0).
+  --version <tag>   Install a specific release tag (e.g., v2.1.0 or 2.1.0).
   --uninstall       Remove Klickr from this system (keeps Linux user config).
   -h, --help        Show this help message.
 
 Examples:
   curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --version v2.0.0
+  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --version v2.1.0
   curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --uninstall
 EOF
 }
 
+resolve_xdg_dir() {
+    local env_val="${1:-}"
+    local fallback="$2"
+    if [[ -n "$env_val" && "$env_val" == /* ]]; then
+        printf '%s' "$env_val"
+    else
+        printf '%s' "$fallback"
+    fi
+}
+
+rollback_linux_install() {
+    if [[ "$LINUX_ROLLBACK_ACTIVE" != true ]]; then
+        return 0
+    fi
+    echo "Error encountered during Linux install; restoring previous Klickr files..." >&2
+    if [[ -n "$LINUX_BACKUP_BIN" && -f "$LINUX_BACKUP_BIN" && -n "$LINUX_DEST_BIN" ]]; then
+        mv -f "$LINUX_BACKUP_BIN" "$LINUX_DEST_BIN" 2>/dev/null || true
+    fi
+    if [[ -n "$LINUX_BACKUP_PACKS" && -d "$LINUX_BACKUP_PACKS" && -n "$LINUX_DEST_PACKS" ]]; then
+        rm -rf "$LINUX_DEST_PACKS" 2>/dev/null || true
+        mv -f "$LINUX_BACKUP_PACKS" "$LINUX_DEST_PACKS" 2>/dev/null || true
+    fi
+    if [[ -n "$LINUX_STAGING_BIN" ]]; then
+        rm -f "$LINUX_STAGING_BIN" 2>/dev/null || true
+    fi
+    if [[ -n "$LINUX_STAGING_PACKS" ]]; then
+        rm -rf "$LINUX_STAGING_PACKS" 2>/dev/null || true
+    fi
+    if [[ "$LINUX_SERVICE_WAS_ACTIVE" == true ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl --user start klickr.service >/dev/null 2>&1 || true
+    fi
+    LINUX_ROLLBACK_ACTIVE=false
+}
+
 cleanup() {
+    rollback_linux_install
     if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR}" ]]; then
         rm -rf "${TMP_DIR}"
     fi
@@ -259,18 +302,26 @@ install_macos() {
 
     cat <<'EOF'
 
-Next steps (first-time setup):
+Next steps (first-time setup & upgrade note):
   1. Open System Settings -> Privacy & Security -> Accessibility and enable Klickr.
   2. Open System Settings -> Privacy & Security -> Input Monitoring and enable Klickr.
-  3. Toggle mute anytime with Cmd+Shift+M.
+  3. Note: GitHub Release builds are ad-hoc signed, so upgrading replaces the
+     code signature and requires re-enabling (or removing & re-adding) Klickr
+     in Accessibility & Input Monitoring, then choosing Quit & Reopen.
+  4. Toggle mute anytime with Cmd+Shift+M.
 EOF
 }
 
 uninstall_linux() {
+    local config_base
+    local data_base
+    config_base="$(resolve_xdg_dir "${XDG_CONFIG_HOME:-}" "${HOME}/.config")"
+    data_base="$(resolve_xdg_dir "${XDG_DATA_HOME:-}" "${HOME}/.local/share")"
+
     local bin_path="${HOME}/.local/bin/klickr"
-    local data_dir="${HOME}/.local/share/klickr"
+    local data_dir="${data_base}/klickr"
     local packs_dir="${data_dir}/SoundPacks"
-    local unit_path="${HOME}/.config/systemd/user/klickr.service"
+    local unit_path="${config_base}/systemd/user/klickr.service"
 
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$unit_path" ]]; then
         echo "Stopping and disabling klickr.service..."
@@ -293,7 +344,7 @@ uninstall_linux() {
     fi
     rmdir "$data_dir" >/dev/null 2>&1 || true
 
-    echo "Done. User configuration under ~/.config/klickr was left intact."
+    echo "Done. User configuration under ${config_base}/klickr was left intact."
     echo "If you installed the RPM package, remove it with: sudo dnf remove klickr"
 }
 
@@ -348,52 +399,66 @@ install_linux() {
         exit 1
     fi
 
-    local service_was_active=false
     if command -v systemctl >/dev/null 2>&1; then
         if systemctl --user is-active --quiet klickr.service 2>/dev/null; then
-            service_was_active=true
+            LINUX_SERVICE_WAS_ACTIVE=true
             echo "Stopping active klickr.service before updating..."
             systemctl --user stop klickr.service >/dev/null 2>&1 || true
         fi
     fi
 
+    local data_base
+    data_base="$(resolve_xdg_dir "${XDG_DATA_HOME:-}" "${HOME}/.local/share")"
     local bin_dir="${HOME}/.local/bin"
-    local data_dir="${HOME}/.local/share/klickr"
+    local data_dir="${data_base}/klickr"
     local dest_bin="${bin_dir}/klickr"
     local dest_packs="${data_dir}/SoundPacks"
     local staging_bin="${bin_dir}/.klickr.new.$$"
+    local backup_bin="${bin_dir}/.klickr.old.$$"
     local staging_packs="${data_dir}/.SoundPacks.new.$$"
     local backup_packs="${data_dir}/.SoundPacks.old.$$"
 
     mkdir -p "$bin_dir" "$data_dir"
 
+    LINUX_DEST_BIN="$dest_bin"
+    LINUX_BACKUP_BIN="$backup_bin"
+    LINUX_STAGING_BIN="$staging_bin"
+    LINUX_DEST_PACKS="$dest_packs"
+    LINUX_BACKUP_PACKS="$backup_packs"
+    LINUX_STAGING_PACKS="$staging_packs"
+    LINUX_ROLLBACK_ACTIVE=true
+
     cp "$src_bin" "$staging_bin"
     chmod 0755 "$staging_bin"
-    mv -f "$staging_bin" "$dest_bin"
 
     rm -rf "$staging_packs"
     cp -a "$src_packs" "$staging_packs"
+
+    if [[ -e "$dest_bin" || -L "$dest_bin" ]]; then
+        rm -f "$backup_bin"
+        mv "$dest_bin" "$backup_bin"
+    fi
+    mv "$staging_bin" "$dest_bin"
+
     if [[ -d "$dest_packs" ]]; then
         rm -rf "$backup_packs"
         mv "$dest_packs" "$backup_packs"
-        if mv "$staging_packs" "$dest_packs"; then
-            rm -rf "$backup_packs"
-        else
-            mv "$backup_packs" "$dest_packs"
-            rm -rf "$staging_packs"
-            echo "Error: Failed to replace ${dest_packs}; previous sound packs restored." >&2
-            exit 1
-        fi
-    else
-        mv "$staging_packs" "$dest_packs"
     fi
+    mv "$staging_packs" "$dest_packs"
 
-    echo "Installed binary to ${dest_bin}."
+    rm -f "$backup_bin"
+    rm -rf "$backup_packs"
+    LINUX_ROLLBACK_ACTIVE=false
+
+    echo "Installed user binary to ${dest_bin} (via curl | bash)."
     echo "Installed sound packs to ${dest_packs}."
 
-    if [[ "$service_was_active" == true ]]; then
-        systemctl --user start klickr.service >/dev/null 2>&1 || true
-        echo "Restarted klickr.service."
+    if [[ "$LINUX_SERVICE_WAS_ACTIVE" == true ]]; then
+        if systemctl --user start klickr.service; then
+            echo "Restarted klickr.service."
+        else
+            echo "Warning: Failed to restart klickr.service. Inspect logs with: journalctl --user -u klickr.service -n 30" >&2
+        fi
     fi
 
     echo ""
@@ -434,7 +499,7 @@ install_linux() {
                 file = $2
                 sub(/^\*/, "", file)
                 sub(/^\.\//, "", file)
-                if (file ~ /^klickr-[0-9A-Za-z._~-]+-1\.x86_64\.rpm$/) {
+                if (file ~ /^klickr-[0-9]+\.[0-9]+\.[0-9]+([.~-][0-9A-Za-z.]+)?-1\.x86_64\.rpm$/) {
                     print file
                     exit
                 }

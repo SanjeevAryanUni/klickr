@@ -7,8 +7,10 @@ public struct RulesSettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var micMonitor = AudioActivityMonitor.shared
     @ObservedObject private var packLibrary = PackLibrary.shared
+    @ObservedObject private var globalHotkey = GlobalHotkey.shared
 
     @State private var showingCreditsSheet = false
+    @State private var showingResetConfirmation = false
     @State private var launchAtLoginNotice: String?
 
     public init() {}
@@ -23,6 +25,14 @@ public struct RulesSettingsView: View {
         }
         .sheet(isPresented: $showingCreditsSheet) {
             CreditsSheetView(packs: packLibrary.packs)
+        }
+        .alert("Reset All Settings?", isPresented: $showingResetConfirmation) {
+            Button("Reset Defaults", role: .destructive) {
+                resetAllSettings()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Restores volume, tone, velocity calibration, auto-mute, and excluded apps to factory defaults. Custom sound packs and Login Item registration are kept.")
         }
     }
 
@@ -43,11 +53,11 @@ public struct RulesSettingsView: View {
                     if micMonitor.isMicrophoneInUse {
                         HStack(spacing: 5) {
                             Image(systemName: "mic.fill")
-                                .font(.system(size: 9))
+                                .font(.system(size: 9.5))
                             Text("Mic in use right now")
                                 .font(.system(size: 9.5, weight: .semibold))
                         }
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color.klickrWarningText)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Color.orange.opacity(0.14), in: Capsule())
@@ -76,9 +86,18 @@ public struct RulesSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Text("Toggle Klickr on or off from any app.")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
+                    if settings.hotkeyEnabled,
+                       let hotkeyError = globalHotkey.registrationError,
+                       !hotkeyError.isEmpty {
+                        Text(hotkeyError)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(Color.klickrWarningText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("Toggle Klickr on or off from any app.")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -167,10 +186,10 @@ public struct RulesSettingsView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 9.5))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.klickrWarningText)
                         Text(notice)
                             .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.klickrWarningText)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 4)
                         if SMAppService.mainApp.status == .requiresApproval {
@@ -186,6 +205,21 @@ public struct RulesSettingsView: View {
                         .font(.system(size: 9.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Divider()
+
+                HStack {
+                    Text("Restore factory preferences")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reset Defaults…") {
+                        showingResetConfirmation = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("Reset all Klickr settings to defaults")
                 }
             }
             .onAppear {
@@ -221,7 +255,7 @@ public struct RulesSettingsView: View {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "checkmark.shield.fill")
                         .font(.system(size: 15))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(Color.klickrSuccessText)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Zero Keystroke Logging")
@@ -345,8 +379,21 @@ public struct RulesSettingsView: View {
         }
     }
 
+    private func resetAllSettings() {
+        settings.resetAllDefaults()
+        let fallbackPack = packLibrary.pack(withId: settings.selectedPackId) ?? packLibrary.packs.first
+        if let pack = fallbackPack {
+            if settings.selectedPackId != pack.id {
+                settings.selectedPackId = pack.id
+            }
+            SoundEngine.shared.loadPack(pack)
+        }
+        SoundEngine.shared.applyMixSettings(settings.snapshot())
+        KeystrokeMonitor.shared.refreshEffectiveStatus()
+    }
+
     private var appVersionDisplay: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         if let build, !build.isEmpty {
             return "v\(version) (\(build))"
@@ -376,11 +423,13 @@ private struct ExcludedAppRow: View {
                 Image(nsImage: icon)
                     .resizable()
                     .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
             } else {
                 Image(systemName: "app.fill")
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
                     .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
             }
 
             VStack(alignment: .leading, spacing: 1) {
@@ -388,7 +437,7 @@ private struct ExcludedAppRow: View {
                     .font(.system(size: 10.5, weight: .medium))
                     .lineLimit(1)
                 Text(bundleId)
-                    .font(.system(size: 8.5, design: .monospaced))
+                    .font(.system(size: 9.5, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -461,7 +510,7 @@ private struct CreditsSheetView: View {
                                     .font(.system(size: 11, weight: .semibold))
                                 if let license = pack.license, !license.isEmpty {
                                     Text(license)
-                                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                         .padding(.horizontal, 4.5)
                                         .padding(.vertical, 1)
                                         .background(Color.accentColor.opacity(0.14), in: Capsule())
@@ -469,7 +518,7 @@ private struct CreditsSheetView: View {
                                 }
                                 if pack.isCustom {
                                     Text("Custom")
-                                        .font(.system(size: 8.5, weight: .bold))
+                                        .font(.system(size: 9.5, weight: .bold))
                                         .padding(.horizontal, 4.5)
                                         .padding(.vertical, 1)
                                         .background(Color.indigo.opacity(0.14), in: Capsule())
@@ -486,7 +535,7 @@ private struct CreditsSheetView: View {
                                let url = URL(string: rawURL),
                                url.scheme == "https" || url.scheme == "http" {
                                 Link(rawURL, destination: url)
-                                    .font(.system(size: 9))
+                                    .font(.system(size: 9.5))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }

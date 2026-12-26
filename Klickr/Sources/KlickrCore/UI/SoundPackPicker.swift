@@ -27,6 +27,7 @@ public enum PackFilterCategory: String, CaseIterable, Identifiable {
             return pack.type.lowercased().contains("linear")
         case .vintage:
             let lower = pack.type.lowercased()
+            let meta = "\(pack.id) \(pack.name) \(pack.description)".lowercased()
             return lower.contains("ibm")
                 || lower.contains("spring")
                 || lower.contains("buckling")
@@ -34,6 +35,8 @@ public enum PackFilterCategory: String, CaseIterable, Identifiable {
                 || lower.contains("vintage")
                 || lower.contains("specialty")
                 || lower.contains("alps")
+                || meta.contains("alps")
+                || meta.contains("vintage")
         }
     }
 }
@@ -45,6 +48,7 @@ public struct SoundPackPicker: View {
     var onVolumeZeroPreview: (() -> Void)?
 
     @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isSearchFocused: Bool
     @State private var searchText: String = ""
     @State private var selectedCategory: PackFilterCategory = .all
@@ -92,13 +96,27 @@ public struct SoundPackPicker: View {
                     .foregroundStyle(.secondary)
 
                 Text("\(filteredPacks.count)")
-                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(Color.secondary.opacity(0.14), in: Capsule())
                     .foregroundStyle(.secondary)
 
                 Spacer()
+
+                Button {
+                    revealCustomPacksFolder()
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3.5)
+                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+                .help("Reveal Custom Packs folder in Finder")
+                .accessibilityLabel("Reveal custom packs folder in Finder")
 
                 Button {
                     presentImportPanel()
@@ -110,7 +128,7 @@ public struct SoundPackPicker: View {
                                 .scaleEffect(0.75)
                         } else {
                             Image(systemName: "plus")
-                                .font(.system(size: 9, weight: .bold))
+                                .font(.system(size: 9.5, weight: .bold))
                         }
                         Text(isImporting ? "Importing…" : "Import…")
                             .font(.system(size: 10, weight: .medium))
@@ -131,7 +149,7 @@ public struct SoundPackPicker: View {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color.klickrWarningText)
                         .padding(.top, 1)
                     Text(error)
                         .font(.system(size: 10))
@@ -142,7 +160,7 @@ public struct SoundPackPicker: View {
                         importError = nil
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
@@ -159,7 +177,7 @@ public struct SoundPackPicker: View {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(Color.klickrSuccessText)
                     Text(success)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.primary)
@@ -219,8 +237,12 @@ public struct SoundPackPicker: View {
 
                         if shouldShow {
                             Button {
-                                withAnimation(.easeOut(duration: 0.14)) {
+                                if reduceMotion {
                                     selectedCategory = category
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        selectedCategory = category
+                                    }
                                 }
                             } label: {
                                 HStack(spacing: 3) {
@@ -228,8 +250,8 @@ public struct SoundPackPicker: View {
                                         .font(.system(size: 9.5, weight: isActive ? .semibold : .medium))
                                     if category != .all && count > 0 {
                                         Text("\(count)")
-                                            .font(.system(size: 8.5, design: .monospaced))
-                                            .opacity(isActive ? 0.85 : 0.6)
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .opacity(isActive ? 0.85 : 0.65)
                                     }
                                 }
                                 .padding(.horizontal, 7.5)
@@ -319,6 +341,12 @@ public struct SoundPackPicker: View {
         } message: { pack in
             Text("“\(pack.name)” will be deleted from Klickr’s custom packs folder.")
         }
+    }
+
+    private func revealCustomPacksFolder() {
+        let dir = PackLibrary.shared.customPacksDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
     }
 
     @MainActor
@@ -430,7 +458,7 @@ private struct SoundPackRow: View {
                                 .lineLimit(1)
 
                             Text(pack.type)
-                                .font(.system(size: 8.5, weight: .bold))
+                                .font(.system(size: 9.5, weight: .bold))
                                 .padding(.horizontal, 4.5)
                                 .padding(.vertical, 1)
                                 .background(typeBadgeColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 3.5, style: .continuous))
@@ -439,7 +467,7 @@ private struct SoundPackRow: View {
 
                             if pack.isCustom {
                                 Text("Custom")
-                                    .font(.system(size: 8, weight: .bold))
+                                    .font(.system(size: 9.5, weight: .bold))
                                     .padding(.horizontal, 4)
                                     .padding(.vertical, 1)
                                     .background(Color.indigo.opacity(0.16), in: RoundedRectangle(cornerRadius: 3.5, style: .continuous))
@@ -447,7 +475,7 @@ private struct SoundPackRow: View {
                             }
                             if pack.hasReleaseSounds {
                                 Image(systemName: "arrow.up.arrow.down")
-                                    .font(.system(size: 7.5, weight: .semibold))
+                                    .font(.system(size: 9.5, weight: .semibold))
                                     .foregroundStyle(.secondary.opacity(0.75))
                                     .help("Includes recorded press & release sounds")
                                     .accessibilityHidden(true)
@@ -540,7 +568,7 @@ private struct SoundPackRow: View {
     private var typeBadgeColor: Color {
         let lower = pack.type.lowercased()
         if lower.contains("clicky") { return .blue }
-        if lower.contains("tactile") { return .orange }
+        if lower.contains("tactile") { return Color.klickrWarningText }
         if lower.contains("linear") { return .red }
         if lower.contains("ibm") || lower.contains("spring") || lower.contains("buckling") { return .purple }
         if lower.contains("electrostatic") || lower.contains("topre") { return .teal }

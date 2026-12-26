@@ -134,6 +134,33 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         GlobalHotkey.shared.unregister()
     }
 
+    private static let interactiveAccessibilityRoles: Set<NSAccessibility.Role> = [
+        .button, .checkBox, .radioButton, .popUpButton, .slider,
+        .disclosureTriangle, .incrementor, .comboBox, .menuButton,
+        .link, .tabGroup, .menuItem
+    ]
+
+    public static func isInteractiveAccessibilityRole(_ role: NSAccessibility.Role?) -> Bool {
+        guard let role else { return false }
+        if interactiveAccessibilityRoles.contains(role) {
+            return true
+        }
+        return role.rawValue == "AXSwitch" || role.rawValue == "AXTab"
+    }
+
+    /// Launches a fresh instance of Klickr and terminates this one once the relaunch succeeds
+    /// (used after granting Accessibility + Input Monitoring permissions).
+    public static func relaunchApp() {
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, error in
+            guard error == nil else { return }
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
     /// Keeps the transient popover open while an `NSOpenPanel` modal runs.
     public func withModalPanel(_ action: () -> Void) {
         guard let popover else {
@@ -171,12 +198,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let windowNumber = event.windowNumber
             let keyCode = event.keyCode
-            let hasCommandOrControl = event.modifierFlags.contains(.command)
-                || event.modifierFlags.contains(.control)
+            let isAutoRepeat = event.isARepeat
+            let modifierFlags = event.modifierFlags
+            let eventTimestamp = event.timestamp
+            let hasCommandOrControl = modifierFlags.contains(.command)
+                || modifierFlags.contains(.control)
             let shouldConsume = MainActor.assumeIsolated {
                 self?.handleLocalKeyDown(
                     windowNumber: windowNumber,
                     keyCode: keyCode,
+                    isAutoRepeat: isAutoRepeat,
+                    modifierFlags: modifierFlags,
+                    eventTimestamp: eventTimestamp,
                     hasCommandOrControl: hasCommandOrControl
                 ) ?? false
             }
@@ -194,6 +227,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
     private func handleLocalKeyDown(
         windowNumber: Int,
         keyCode: UInt16,
+        isAutoRepeat: Bool,
+        modifierFlags: NSEvent.ModifierFlags,
+        eventTimestamp: TimeInterval,
         hasCommandOrControl: Bool
     ) -> Bool {
         guard let popover,
@@ -212,6 +248,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         case .passThrough:
             return false
         case .swallow:
+            // Preserve pre-TCC audible audition without letting unhandled keys trigger NSBeep.
+            if !KeystrokeMonitor.shared.hasActiveTap {
+                KeystrokeMonitor.shared.handleLocalAuditionKeyDown(
+                    keyCode: keyCode,
+                    isAutoRepeat: isAutoRepeat,
+                    modifierFlags: modifierFlags,
+                    eventTimestamp: eventTimestamp
+                )
+            }
             return true
         case .closePopover:
             popover.performClose(nil)
@@ -227,8 +272,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
     }
 
     private static func isInteractiveControl(_ responder: NSResponder?) -> Bool {
-        guard let control = responder as? NSControl else { return false }
-        return !(control is NSTextField)
+        if let control = responder as? NSControl {
+            return !(control is NSTextField)
+        }
+        // SwiftUI `.plain` buttons keep `firstResponder` on the hosting view while exposing
+        // the focused button/control via `accessibilityFocusedUIElement()`.
+        if let focusedElement = (responder as? NSView)?.accessibilityFocusedUIElement as? NSAccessibilityProtocol {
+            return isInteractiveAccessibilityRole(focusedElement.accessibilityRole())
+        }
+        return false
     }
 
     // MARK: - Status Item & Popover Setup
@@ -247,7 +299,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         let popover = NSPopover()
         popover.contentSize = NSSize(width: PopoverLayout.width, height: PopoverLayout.height)
         popover.behavior = .transient
-        popover.animates = true
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         popover.delegate = self
         popover.contentViewController = NSHostingController(
             rootView: PopoverView(navigation: navigationState)
@@ -337,6 +389,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
 
     private func showPopover(relativeTo button: NSStatusBarButton) {
         guard let popover else { return }
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
         NSApp.activate(ignoringOtherApps: true)

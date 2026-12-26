@@ -1,6 +1,7 @@
 import SwiftUI
 
 public struct LiveTelemetryView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lastTelemetry: KeystrokeTelemetry?
     @State private var pulseActive = false
     @State private var pulseGeneration = 0
@@ -21,8 +22,8 @@ public struct LiveTelemetryView: View {
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
                             .stroke(tierColor.opacity(pulseActive ? 0.55 : 0.18), lineWidth: 0.9)
                     )
-                    .scaleEffect(pulseActive ? (isRelease ? 1.03 : 1.08) : 1.0)
-                    .animation(.easeOut(duration: 0.12), value: pulseActive)
+                    .scaleEffect(!reduceMotion && pulseActive ? (isRelease ? 1.03 : 1.08) : 1.0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: pulseActive)
 
                 Image(systemName: keyIcon)
                     .font(.system(size: 14, weight: .semibold))
@@ -38,9 +39,9 @@ public struct LiveTelemetryView: View {
 
                     if let phase = lastTelemetry?.phase {
                         Text(phase == .press ? "DOWN" : "UP")
-                            .font(.system(size: 7.5, weight: .heavy, design: .monospaced))
+                            .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
                             .padding(.horizontal, 4)
-                            .padding(.vertical, 1.5)
+                            .padding(.vertical, 1)
                             .background(
                                 phase == .press ? tierColor.opacity(0.20) : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 3, style: .continuous)
@@ -54,9 +55,9 @@ public struct LiveTelemetryView: View {
 
                     if let tier = lastTelemetry?.velocityTier {
                         Text(tier.displayName.uppercased())
-                            .font(.system(size: 7.5, weight: .heavy))
+                            .font(.system(size: 9.5, weight: .heavy))
                             .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1.5)
+                            .padding(.vertical, 1)
                             .background(tierColor.opacity(0.16), in: Capsule())
                             .foregroundStyle(tierColor)
                     }
@@ -80,15 +81,15 @@ public struct LiveTelemetryView: View {
                             .fill(active ? color(for: tier) : Color.primary.opacity(0.10))
                             .frame(width: 6, height: barHeight(for: tier))
                             .opacity(active && isRelease ? 0.65 : 1.0)
-                            .animation(.easeOut(duration: 0.09), value: tierIndex)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: tierIndex)
                     }
                 }
                 .frame(height: 16, alignment: .bottom)
 
                 Text(tierIndex > 0 ? "VELOCITY" : "IDLE")
-                    .font(.system(size: 7.5, weight: .bold))
-                    .tracking(0.5)
-                    .foregroundStyle(.secondary.opacity(0.8))
+                    .font(.system(size: 9.5, weight: .bold))
+                    .tracking(0.4)
+                    .foregroundStyle(.secondary.opacity(0.85))
             }
         }
         .padding(.horizontal, 10)

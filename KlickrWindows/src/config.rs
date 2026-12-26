@@ -12,6 +12,7 @@ pub const DEFAULT_SENSITIVITY: f64 = 1.0;
 pub const DEFAULT_TONE_BALANCE: f64 = 0.0;
 pub const DEFAULT_RELEASE_VOLUME: f64 = 0.55;
 pub const DEFAULT_SPATIAL_WIDTH: f64 = 0.6;
+pub const DEFAULT_REVERB_MIX: f64 = 0.0;
 
 fn default_true() -> bool {
     true
@@ -37,8 +38,12 @@ fn default_release_volume() -> f64 {
 fn default_spatial_width() -> f64 {
     DEFAULT_SPATIAL_WIDTH
 }
+fn default_reverb_mix() -> f64 {
+    DEFAULT_REVERB_MIX
+}
 
-/// User configuration persisted atomically to `%APPDATA%\Klickr\config.json`.
+/// User configuration persisted atomically to `%APPDATA%\Klickr\config.json`
+/// (or `$XDG_CONFIG_HOME/klickr/config.json` on Unix).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -62,6 +67,8 @@ pub struct AppConfig {
     pub spatial_audio: bool,
     #[serde(default = "default_spatial_width")]
     pub spatial_width: f64,
+    #[serde(default = "default_reverb_mix")]
+    pub reverb_mix: f64,
     #[serde(default = "default_true")]
     pub pitch_variation: bool,
     #[serde(default = "default_true")]
@@ -74,6 +81,8 @@ pub struct AppConfig {
     pub hotkey_enabled: bool,
     #[serde(default)]
     pub excluded_exes: Vec<String>,
+    #[serde(default = "default_false")]
+    pub has_shown_welcome: bool,
 }
 
 impl Default for AppConfig {
@@ -89,12 +98,14 @@ impl Default for AppConfig {
             release_volume: DEFAULT_RELEASE_VOLUME,
             spatial_audio: true,
             spatial_width: DEFAULT_SPATIAL_WIDTH,
+            reverb_mix: DEFAULT_REVERB_MIX,
             pitch_variation: true,
             play_modifier_keys: true,
             play_key_repeat: false,
             auto_mute_on_mic: true,
             hotkey_enabled: true,
             excluded_exes: Vec::new(),
+            has_shown_welcome: false,
         }
     }
 }
@@ -113,18 +124,23 @@ impl AppConfig {
         self.tone_balance = clamp_finite(self.tone_balance, -1.0, 1.0, DEFAULT_TONE_BALANCE);
         self.release_volume = clamp_finite(self.release_volume, 0.0, 1.0, DEFAULT_RELEASE_VOLUME);
         self.spatial_width = clamp_finite(self.spatial_width, 0.0, 1.0, DEFAULT_SPATIAL_WIDTH);
+        self.reverb_mix = clamp_finite(self.reverb_mix, 0.0, 0.25, DEFAULT_REVERB_MIX);
         self.excluded_exes = normalize_exes(self.excluded_exes);
         self
     }
 
-    /// Loads config from `path`, falling back to defaults if missing or invalid.
+    /// Loads config from `path`, backing up any corrupt JSON to sibling `.bak` before
+    /// falling back to defaults.
     pub fn load_from_path(path: &Path) -> Self {
         let Ok(bytes) = fs::read(path) else {
             return Self::default();
         };
         match serde_json::from_slice::<AppConfig>(&bytes) {
             Ok(cfg) => cfg.sanitized(),
-            Err(_) => Self::default(),
+            Err(_) => {
+                backup_corrupt_config(path, &bytes);
+                Self::default()
+            }
         }
     }
 
@@ -179,16 +195,76 @@ impl AppConfig {
     }
 }
 
-/// Returns `%APPDATA%\Klickr` on Windows (or `$HOME/.config/klickr` on non-Windows).
+fn backup_corrupt_config(path: &Path, bytes: &[u8]) {
+    let bak_name = format!(
+        "{}.bak",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json")
+    );
+    let bak_path = path.with_file_name(bak_name);
+    if fs::rename(path, &bak_path).is_err() {
+        let _ = fs::write(&bak_path, bytes);
+    }
+}
+
+/// Returns `%APPDATA%\Klickr` on Windows, or `$XDG_CONFIG_HOME/klickr`
+/// (falling back to `$HOME/.config/klickr`) on non-Windows platforms.
 pub fn app_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("Klickr");
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join("Klickr");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".config").join("klickr");
+        }
+        PathBuf::from(".").join("Klickr")
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_non_windows_app_data_dir(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn resolve_non_windows_app_data_dir(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(xdg) = xdg_config_home {
+        let candidate = match xdg.to_str() {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            }
+            None => {
+                if xdg.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(xdg))
+                }
+            }
+        };
+        if let Some(path) = candidate {
+            if path.is_absolute() {
+                return path.join("klickr");
+            }
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".config").join("klickr");
+    if let Some(home_dir) = home {
+        if !home_dir.is_empty() {
+            return PathBuf::from(home_dir).join(".config").join("klickr");
+        }
     }
     PathBuf::from(".").join("Klickr")
 }
@@ -261,18 +337,22 @@ mod tests {
             release_volume: 0.35,
             spatial_audio: false,
             spatial_width: 0.85,
+            reverb_mix: 0.18,
             pitch_variation: false,
             play_modifier_keys: false,
             play_key_repeat: true,
             auto_mute_on_mic: false,
             hotkey_enabled: false,
             excluded_exes: vec!["C:\\Games\\Valorant.EXE".to_string(), "discord.exe".to_string()],
+            has_shown_welcome: true,
         };
 
         cfg.save_to_path(&path).expect("save should succeed");
         let loaded = AppConfig::load_from_path(&path);
         assert_eq!(loaded, cfg.sanitized());
         assert_eq!(loaded.excluded_exes, vec!["discord.exe", "valorant.exe"]);
+        assert!((loaded.reverb_mix - 0.18).abs() < 1e-6);
+        assert!(loaded.has_shown_welcome);
 
         if let Some(dir) = path.parent() {
             let _ = fs::remove_dir_all(dir);
@@ -288,6 +368,7 @@ mod tests {
             tone_balance: -99.0,
             release_volume: -0.5,
             spatial_width: f64::INFINITY,
+            reverb_mix: 0.9,
             excluded_exes: vec!["  Zoom.exe ".to_string(), "zoom.exe".to_string(), "".to_string()],
             ..AppConfig::default()
         };
@@ -299,7 +380,22 @@ mod tests {
         assert_eq!(clean.tone_balance, -1.0);
         assert_eq!(clean.release_volume, 0.0);
         assert_eq!(clean.spatial_width, DEFAULT_SPATIAL_WIDTH);
+        assert_eq!(clean.reverb_mix, 0.25);
         assert_eq!(clean.excluded_exes, vec!["zoom.exe"]);
+
+        let negative_reverb = AppConfig {
+            reverb_mix: -0.5,
+            ..AppConfig::default()
+        }
+        .sanitized();
+        assert_eq!(negative_reverb.reverb_mix, 0.0);
+
+        let nan_reverb = AppConfig {
+            reverb_mix: f64::NAN,
+            ..AppConfig::default()
+        }
+        .sanitized();
+        assert_eq!(nan_reverb.reverb_mix, DEFAULT_REVERB_MIX);
     }
 
     #[test]
@@ -318,18 +414,74 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_corrupt_json_falls_back_to_defaults() {
+    fn missing_or_corrupt_json_backs_up_to_bak_and_returns_defaults() {
         let path = temp_config_path("corrupt");
+        let bak_path = path.with_file_name("config.json.bak");
         assert_eq!(AppConfig::load_from_path(&path), AppConfig::default());
+        assert!(!bak_path.exists());
 
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).expect("mkdir");
         }
-        fs::write(&path, b"{not valid json").expect("write");
-        assert_eq!(AppConfig::load_from_path(&path), AppConfig::default());
+        let corrupt_bytes = b"{not valid json!!";
+        fs::write(&path, corrupt_bytes).expect("write");
+        let loaded = AppConfig::load_from_path(&path);
+        assert_eq!(loaded, AppConfig::default());
+        assert!(!loaded.has_shown_welcome);
+        assert_eq!(loaded.reverb_mix, DEFAULT_REVERB_MIX);
+        assert!(bak_path.is_file(), "corrupt config.json should be backed up to .bak");
+        assert_eq!(fs::read(&bak_path).expect("read bak"), corrupt_bytes);
 
         if let Some(dir) = path.parent() {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn legacy_json_without_new_fields_loads_defaults_for_reverb_and_welcome() {
+        let path = temp_config_path("legacy");
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        fs::write(&path, br#"{"volume": 0.65, "selected_pack_id": "topre"}"#).expect("write");
+        let loaded = AppConfig::load_from_path(&path);
+        assert!((loaded.volume - 0.65).abs() < 1e-6);
+        assert_eq!(loaded.selected_pack_id, "topre");
+        assert_eq!(loaded.reverb_mix, DEFAULT_REVERB_MIX);
+        assert!(!loaded.has_shown_welcome);
+
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn non_windows_app_data_respects_xdg_config_home() {
+        assert_eq!(
+            resolve_non_windows_app_data_dir(
+                Some(std::ffi::OsStr::new("/tmp/xdg-cfg")),
+                Some(std::ffi::OsStr::new("/home/tester")),
+            ),
+            PathBuf::from("/tmp/xdg-cfg/klickr")
+        );
+        // Empty or relative XDG_CONFIG_HOME falls back per XDG Base Directory spec.
+        assert_eq!(
+            resolve_non_windows_app_data_dir(
+                Some(std::ffi::OsStr::new("   ")),
+                Some(std::ffi::OsStr::new("/home/tester")),
+            ),
+            PathBuf::from("/home/tester/.config/klickr")
+        );
+        assert_eq!(
+            resolve_non_windows_app_data_dir(
+                Some(std::ffi::OsStr::new("relative/cfg")),
+                Some(std::ffi::OsStr::new("/home/tester")),
+            ),
+            PathBuf::from("/home/tester/.config/klickr")
+        );
+        assert_eq!(
+            resolve_non_windows_app_data_dir(None, Some(std::ffi::OsStr::new("/home/tester"))),
+            PathBuf::from("/home/tester/.config/klickr")
+        );
     }
 }

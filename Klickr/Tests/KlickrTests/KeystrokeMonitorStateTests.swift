@@ -121,4 +121,21 @@ final class KeystrokeMonitorStateTests: XCTestCase {
         XCTAssertEqual(KeyGroup.keyCode(fromHIDUsage: 0x28), 36) // Return
         XCTAssertEqual(KeyGroup.keyCode(fromHIDUsage: 0x2A), 51) // Backspace
     }
+
+    func testNeedsRestartForPermissionsOnlyWhenBothGrantedWithoutTap() {
+        XCTAssertTrue(KeystrokeMonitor.needsRestartForPermissions(accessibility: true, inputMonitoring: true, hasActiveTap: false))
+        XCTAssertFalse(KeystrokeMonitor.needsRestartForPermissions(accessibility: true, inputMonitoring: true, hasActiveTap: true))
+        XCTAssertFalse(KeystrokeMonitor.needsRestartForPermissions(accessibility: true, inputMonitoring: false, hasActiveTap: false))
+        XCTAssertFalse(KeystrokeMonitor.needsRestartForPermissions(accessibility: false, inputMonitoring: true, hasActiveTap: false))
+        XCTAssertFalse(KeystrokeMonitor.needsRestartForPermissions(accessibility: false, inputMonitoring: false, hasActiveTap: false))
+    }
+
+    func testShouldProcessLocalKeyDownDeduplicatesMatchingTimestampAndKeyCode() {
+        let monitor = KeystrokeMonitor.shared
+        let ts = 1234.5678
+        XCTAssertTrue(monitor.shouldProcessLocalKeyDown(keyCode: 0, eventTimestamp: ts))
+        XCTAssertFalse(monitor.shouldProcessLocalKeyDown(keyCode: 0, eventTimestamp: ts))
+        XCTAssertTrue(monitor.shouldProcessLocalKeyDown(keyCode: 1, eventTimestamp: ts))
+        XCTAssertTrue(monitor.shouldProcessLocalKeyDown(keyCode: 1, eventTimestamp: ts + 0.01))
+    }
 }

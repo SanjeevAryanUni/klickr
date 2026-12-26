@@ -10,8 +10,57 @@ permissions:
   contents: read
 
 jobs:
+  version-check:
+    runs-on: ubuntu-24.04
+    outputs:
+      raw_version: ${{ steps.check.outputs.raw_version }}
+      rpm_version: ${{ steps.check.outputs.rpm_version }}
+      asset_version: ${{ steps.check.outputs.asset_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Cargo versions and tag consistency
+        id: check
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          WIN_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' KlickrWindows/Cargo.toml)"
+          LIN_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' KlickrLinux/Cargo.toml)"
+          echo "KlickrWindows/Cargo.toml version: ${WIN_VER}"
+          echo "KlickrLinux/Cargo.toml version:   ${LIN_VER}"
+          if [[ "$WIN_VER" != "$LIN_VER" ]]; then
+            echo "::error::Cargo.toml versions differ (${WIN_VER} vs ${LIN_VER})."
+            exit 1
+          fi
+
+          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" == v* ]]; then
+            RAW_VERSION="${REF_NAME#v}"
+            TAG_BASE="${RAW_VERSION%%-*}"
+            if [[ "$WIN_VER" != "$RAW_VERSION" && "$WIN_VER" != "$TAG_BASE" ]]; then
+              echo "::error::Cargo.toml version (${WIN_VER}) does not match tag (${REF_NAME})."
+              exit 1
+            fi
+            if [[ "$RAW_VERSION" != "$TAG_BASE" && "$WIN_VER" != "$RAW_VERSION" ]]; then
+              echo "::warning::Pre-release tag (${REF_NAME}) builds crates with base version (${WIN_VER})."
+            fi
+          else
+            RAW_VERSION="$WIN_VER"
+          fi
+
+          RPM_VERSION="$(printf '%s' "$RAW_VERSION" | tr '-' '~')"
+          ASSET_VERSION="$(printf '%s' "$RPM_VERSION" | tr '~' '.')"
+          echo "raw_version=${RAW_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "rpm_version=${RPM_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "asset_version=${ASSET_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate shell scripts
+        run: bash -n install.sh packaging/build_rpm.sh scripts/build_app.sh
+
   build-macos:
     runs-on: macos-15
+    needs: [version-check]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,9 +68,14 @@ jobs:
       - name: Verify sound packs
         run: python3 scripts/build_soundpacks.py --verify-only
 
+      - name: Run unit tests
+        working-directory: Klickr
+        run: swift test
+
       - name: Build and ad-hoc sign Klickr.app
         env:
           SIGN_IDENTITY: "-"
+          APP_VERSION: ${{ needs.version-check.outputs.raw_version }}
         run: ./scripts/build_app.sh
 
       - name: Verify app bundle signature
@@ -39,6 +93,7 @@ jobs:
 
   build-windows:
     runs-on: windows-latest
+    needs: [version-check]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -78,24 +133,10 @@ jobs:
 
   build-linux:
     runs-on: ubuntu-24.04
+    needs: [version-check]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Resolve release version
-        id: meta
-        env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" == v* ]]; then
-            RAW_VERSION="${REF_NAME#v}"
-          else
-            RAW_VERSION="2.0.0"
-          fi
-          RPM_VERSION="$(printf '%s' "$RAW_VERSION" | tr '-' '~')"
-          echo "raw_version=${RAW_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "rpm_version=${RPM_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Install Linux build and packaging dependencies
         run: |
@@ -128,14 +169,15 @@ jobs:
 
       - name: Build and verify RPM package
         env:
-          RPM_VERSION: ${{ steps.meta.outputs.rpm_version }}
+          RPM_VERSION: ${{ needs.version-check.outputs.rpm_version }}
+          ASSET_VERSION: ${{ needs.version-check.outputs.asset_version }}
         run: |
           chmod +x packaging/build_rpm.sh
           ./packaging/build_rpm.sh \
             --version "$RPM_VERSION" \
             --bin KlickrLinux/target/release/klickr \
             --out-dir dist-rpm
-          rpm -qpl "dist-rpm/klickr-${RPM_VERSION}-1.x86_64.rpm"
+          rpm -qpl "dist-rpm/klickr-${ASSET_VERSION}-1.x86_64.rpm"
 
       - name: Upload Linux tarball artifact
         uses: actions/upload-artifact@v4
@@ -163,9 +205,14 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Normalize pre-release RPM filenames and generate SHA256SUMS.txt
         run: |
           cd release-assets
+          for rpm_file in klickr-*-1.x86_64.rpm; do
+            if [[ "$rpm_file" == *"~"* ]]; then
+              mv "$rpm_file" "${rpm_file//\~/.}"
+            fi
+          done
           sha256sum \
             Klickr-macOS-arm64.zip \
             Klickr-Windows-x64.zip \

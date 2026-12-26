@@ -10,6 +10,15 @@ pub enum KeyPhase {
     Release,
 }
 
+impl KeyPhase {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            KeyPhase::Press => "Press",
+            KeyPhase::Release => "Release",
+        }
+    }
+}
+
 /// Logical key acoustic group matching Klickr's Schema v2 sound pack manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,6 +49,17 @@ impl KeyGroup {
             KeyGroup::Enter => "enter",
             KeyGroup::Backspace => "backspace",
             KeyGroup::Navigation => "navigation",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            KeyGroup::Alpha => "Alpha",
+            KeyGroup::Modifier => "Modifier",
+            KeyGroup::Space => "Space",
+            KeyGroup::Enter => "Enter",
+            KeyGroup::Backspace => "Backspace",
+            KeyGroup::Navigation => "Navigation",
         }
     }
 
@@ -75,7 +95,8 @@ impl KeyGroup {
             | vk::LEFT
             | vk::UP
             | vk::RIGHT
-            | vk::DOWN => KeyGroup::Navigation,
+            | vk::DOWN
+            | vk::INSERT => KeyGroup::Navigation,
 
             _ => KeyGroup::Alpha,
         }
@@ -170,6 +191,7 @@ impl KeyGroup {
 
             // Navigation & arrow cluster
             vk::LEFT => 0.24,
+            vk::INSERT => 0.28,
             vk::HOME => 0.28,
             vk::DELETE => 0.28,
             vk::DOWN => 0.29,
@@ -178,6 +200,7 @@ impl KeyGroup {
             vk::PRIOR => 0.33, // Page Up
             vk::NEXT => 0.34,  // Page Down
             vk::RIGHT => 0.34,
+            vk::OEM_102 => -0.33, // ISO <>| key next to Left Shift
 
             // Numpad
             vk::NUMPAD0..=vk::DIVIDE | vk::NUMLOCK => 0.32,
@@ -206,6 +229,7 @@ pub mod vk {
     pub const UP: u16 = 0x26;
     pub const RIGHT: u16 = 0x27;
     pub const DOWN: u16 = 0x28;
+    pub const INSERT: u16 = 0x2D;
     pub const DELETE: u16 = 0x2E;
 
     pub const KEY_0: u16 = 0x30;
@@ -286,6 +310,7 @@ pub mod vk {
     pub const OEM_5: u16 = 0xDC;
     pub const OEM_6: u16 = 0xDD;
     pub const OEM_7: u16 = 0xDE;
+    pub const OEM_102: u16 = 0xE2;
 }
 
 /// Decision produced by `KeyStateTracker` for a raw press or release event.
@@ -507,5 +532,17 @@ mod tests {
         tracker.reset();
         assert!(!tracker.is_pressed(vk::E));
         assert!(tracker.handle_key_up(vk::E, true, true).is_none());
+    }
+
+    #[test]
+    fn display_names_and_iso_insert_keys_are_consistent() {
+        assert_eq!(KeyGroup::Alpha.display_name(), "Alpha");
+        assert_eq!(KeyGroup::Navigation.display_name(), "Navigation");
+        assert_eq!(KeyPhase::Press.display_name(), "Press");
+        assert_eq!(KeyPhase::Release.display_name(), "Release");
+        assert_eq!(KeyGroup::from_vk(vk::INSERT), KeyGroup::Navigation);
+        assert_eq!(KeyGroup::from_vk(vk::OEM_102), KeyGroup::Alpha);
+        assert!(KeyGroup::pan_position(vk::OEM_102) < 0.0);
+        assert!(KeyGroup::pan_position(vk::INSERT) > 0.0);
     }
 }

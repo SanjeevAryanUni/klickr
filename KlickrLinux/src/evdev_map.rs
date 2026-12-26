@@ -77,6 +77,7 @@ pub mod code {
     pub const KEY_F9: u16 = 67;
     pub const KEY_F10: u16 = 68;
     pub const KEY_NUMLOCK: u16 = 69;
+    pub const KEY_SCROLLLOCK: u16 = 70;
     pub const KEY_KP7: u16 = 71;
     pub const KEY_KP8: u16 = 72;
     pub const KEY_KP9: u16 = 73;
@@ -90,11 +91,13 @@ pub mod code {
     pub const KEY_KP3: u16 = 81;
     pub const KEY_KP0: u16 = 82;
     pub const KEY_KPDOT: u16 = 83;
+    pub const KEY_102ND: u16 = 86;
     pub const KEY_F11: u16 = 87;
     pub const KEY_F12: u16 = 88;
     pub const KEY_KPENTER: u16 = 96;
     pub const KEY_RIGHTCTRL: u16 = 97;
     pub const KEY_KPSLASH: u16 = 98;
+    pub const KEY_SYSRQ: u16 = 99;
     pub const KEY_RIGHTALT: u16 = 100;
     pub const KEY_HOME: u16 = 102;
     pub const KEY_UP: u16 = 103;
@@ -104,7 +107,9 @@ pub mod code {
     pub const KEY_END: u16 = 107;
     pub const KEY_DOWN: u16 = 108;
     pub const KEY_PAGEDOWN: u16 = 109;
+    pub const KEY_INSERT: u16 = 110;
     pub const KEY_DELETE: u16 = 111;
+    pub const KEY_PAUSE: u16 = 119;
     pub const KEY_LEFTMETA: u16 = 125;
     pub const KEY_RIGHTMETA: u16 = 126;
     pub const KEY_COMPOSE: u16 = 127;
@@ -124,6 +129,11 @@ const VK_MULTIPLY: u16 = 0x6A;
 const VK_ADD: u16 = 0x6B;
 const VK_SUBTRACT: u16 = 0x6D;
 const VK_DECIMAL: u16 = 0x6E;
+const VK_PAUSE: u16 = 0x13;
+const VK_SNAPSHOT: u16 = 0x2C;
+const VK_INSERT: u16 = 0x2D;
+const VK_SCROLL: u16 = 0x91;
+const VK_OEM_102: u16 = 0xE2;
 
 /// Translates a Linux `EV_KEY` numeric code into the corresponding Windows `VK_*` code.
 /// Returns `None` for mouse buttons, media keys, and non-keyboard event codes.
@@ -204,6 +214,7 @@ pub fn evdev_to_vk(evdev_code: u16) -> Option<u16> {
         code::KEY_F9 => vk::F9,
         code::KEY_F10 => vk::F10,
         code::KEY_NUMLOCK => vk::NUMLOCK,
+        code::KEY_SCROLLLOCK => VK_SCROLL,
 
         code::KEY_KP7 => VK_NUMPAD7,
         code::KEY_KP8 => VK_NUMPAD8,
@@ -218,6 +229,7 @@ pub fn evdev_to_vk(evdev_code: u16) -> Option<u16> {
         code::KEY_KP3 => VK_NUMPAD3,
         code::KEY_KP0 => vk::NUMPAD0,
         code::KEY_KPDOT => VK_DECIMAL,
+        code::KEY_102ND => VK_OEM_102,
 
         code::KEY_F11 => vk::F11,
         code::KEY_F12 => vk::F12,
@@ -225,6 +237,7 @@ pub fn evdev_to_vk(evdev_code: u16) -> Option<u16> {
         code::KEY_KPENTER => vk::RETURN,
         code::KEY_RIGHTCTRL => vk::RCONTROL,
         code::KEY_KPSLASH => vk::DIVIDE,
+        code::KEY_SYSRQ => VK_SNAPSHOT,
         code::KEY_RIGHTALT => vk::RMENU,
         code::KEY_HOME => vk::HOME,
         code::KEY_UP => vk::UP,
@@ -234,7 +247,9 @@ pub fn evdev_to_vk(evdev_code: u16) -> Option<u16> {
         code::KEY_END => vk::END,
         code::KEY_DOWN => vk::DOWN,
         code::KEY_PAGEDOWN => vk::NEXT,
+        code::KEY_INSERT => VK_INSERT,
         code::KEY_DELETE => vk::DELETE,
+        code::KEY_PAUSE => VK_PAUSE,
         code::KEY_LEFTMETA => vk::LWIN,
         code::KEY_RIGHTMETA => vk::RWIN,
         code::KEY_COMPOSE => vk::APPS,
@@ -351,6 +366,27 @@ mod tests {
         assert_eq!(KeyGroup::from_vk(evdev_to_vk(code::KEY_UP).unwrap()), KeyGroup::Navigation);
         assert!(KeyGroup::pan_position(evdev_to_vk(code::KEY_Q).unwrap()) < 0.0);
         assert!(KeyGroup::pan_position(evdev_to_vk(code::KEY_P).unwrap()) > 0.0);
+    }
+
+    #[test]
+    fn maps_iso_and_extended_system_keys() {
+        assert_eq!(evdev_to_vk(code::KEY_102ND), Some(VK_OEM_102));
+        assert_eq!(evdev_to_vk(code::KEY_INSERT), Some(VK_INSERT));
+        assert_eq!(evdev_to_vk(code::KEY_SYSRQ), Some(VK_SNAPSHOT));
+        assert_eq!(evdev_to_vk(code::KEY_SCROLLLOCK), Some(VK_SCROLL));
+        assert_eq!(evdev_to_vk(code::KEY_PAUSE), Some(VK_PAUSE));
+
+        for ev in [
+            code::KEY_102ND,
+            code::KEY_INSERT,
+            code::KEY_SYSRQ,
+            code::KEY_SCROLLLOCK,
+            code::KEY_PAUSE,
+        ] {
+            let vk_code = evdev_to_vk(ev).expect("extended key must map");
+            let pan = KeyGroup::pan_position(vk_code);
+            assert!((-0.35..=0.35).contains(&pan));
+        }
     }
 
     #[test]

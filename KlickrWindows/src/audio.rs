@@ -8,6 +8,8 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 
 use klickr::dsp::Mixer;
 
+use crate::state::AppState;
+
 /// Owns the WASAPI shared-mode output stream on a dedicated supervisor thread.
 /// Automatically rebuilds the stream with bounded backoff when the default output
 /// device errors or disconnects (e.g., Bluetooth headset plug/unplug).
@@ -18,7 +20,7 @@ pub struct AudioOutput {
 }
 
 impl AudioOutput {
-    pub fn start(mixer: Arc<Mixer>) -> Self {
+    pub fn start(state: Arc<AppState>) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let rebuild_signal = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -27,7 +29,7 @@ impl AudioOutput {
 
         let handle = thread::Builder::new()
             .name("klickr-audio".to_string())
-            .spawn(move || supervisor_loop(mixer, thread_stop, thread_signal))
+            .spawn(move || supervisor_loop(state, thread_stop, thread_signal))
             .ok();
 
         Self {
@@ -57,24 +59,31 @@ impl Drop for AudioOutput {
 }
 
 fn supervisor_loop(
-    mixer: Arc<Mixer>,
+    state: Arc<AppState>,
     stop_flag: Arc<AtomicBool>,
     rebuild_signal: Arc<(Mutex<bool>, Condvar)>,
 ) {
     let mut backoff = Duration::from_millis(500);
 
     while !stop_flag.load(Ordering::Acquire) {
-        let stream = match build_default_stream(Arc::clone(&mixer), Arc::clone(&rebuild_signal)) {
-            Ok(stream) => {
+        // Clear pending rebuild flag before opening so any error fired during startup is preserved.
+        {
+            let (lock, _) = &*rebuild_signal;
+            if let Ok(mut needs_rebuild) = lock.lock() {
+                *needs_rebuild = false;
+            }
+        }
+
+        let stream = match build_default_stream(Arc::clone(&state), Arc::clone(&rebuild_signal)) {
+            Ok((stream, device_name)) => {
                 backoff = Duration::from_millis(500);
-                // Reset rebuild flag after successfully opening a fresh stream.
-                let (lock, _) = &*rebuild_signal;
-                if let Ok(mut needs_rebuild) = lock.lock() {
-                    *needs_rebuild = false;
-                }
+                state.set_audio_device_name(device_name);
+                state.set_audio_error(None);
                 stream
             }
-            Err(_) => {
+            Err(err) => {
+                state.set_audio_device_name(None);
+                state.set_audio_error(Some(err));
                 wait_for_signal_or_timeout(&stop_flag, &rebuild_signal, backoff);
                 backoff = (backoff * 2).min(Duration::from_secs(5));
                 continue;
@@ -109,31 +118,35 @@ fn wait_for_signal_or_timeout(
 ) {
     let (lock, cvar) = rebuild_signal;
     if let Ok(guard) = lock.lock() {
-        if !stop_flag.load(Ordering::Acquire) {
+        if !stop_flag.load(Ordering::Acquire) && !*guard {
             let _ = cvar.wait_timeout(guard, duration);
         }
     }
 }
 
 fn build_default_stream(
-    mixer: Arc<Mixer>,
+    state: Arc<AppState>,
     rebuild_signal: Arc<(Mutex<bool>, Condvar)>,
-) -> Result<Stream, String> {
+) -> Result<(Stream, Option<String>), String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
-        .ok_or_else(|| "no default output device".to_string())?;
+        .ok_or_else(|| "No default audio output device".to_string())?;
+    let device_name = device.name().ok();
     let supported = device
         .default_output_config()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Audio device config error: {}", e))?;
 
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let sample_rate = config.sample_rate.0;
     let channels = (config.channels as usize).max(1);
+    let mixer = Arc::clone(&state.mixer);
 
+    let err_state = Arc::clone(&state);
     let err_signal = Arc::clone(&rebuild_signal);
-    let err_fn = move |_err| {
+    let err_fn = move |err: cpal::StreamError| {
+        err_state.set_audio_error(Some(format!("Audio stream disconnected: {}", err)));
         let (lock, cvar) = &*err_signal;
         if let Ok(mut guard) = lock.lock() {
             *guard = true;
@@ -151,7 +164,7 @@ fn build_default_stream(
                 err_fn,
                 None,
             )
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| format!("Failed to open audio stream: {}", e))?,
         SampleFormat::I16 => device
             .build_output_stream(
                 &config,
@@ -163,7 +176,7 @@ fn build_default_stream(
                 err_fn,
                 None,
             )
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| format!("Failed to open audio stream: {}", e))?,
         SampleFormat::U16 => device
             .build_output_stream(
                 &config,
@@ -176,7 +189,7 @@ fn build_default_stream(
                 err_fn,
                 None,
             )
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| format!("Failed to open audio stream: {}", e))?,
         SampleFormat::I32 => device
             .build_output_stream(
                 &config,
@@ -188,15 +201,18 @@ fn build_default_stream(
                 err_fn,
                 None,
             )
-            .map_err(|e| e.to_string())?,
-        other => return Err(format!("unsupported sample format: {:?}", other)),
+            .map_err(|e| format!("Failed to open audio stream: {}", e))?,
+        other => return Err(format!("Unsupported audio sample format: {:?}", other)),
     };
 
-    stream.play().map_err(|e| e.to_string())?;
-    Ok(stream)
+    stream
+        .play()
+        .map_err(|e| format!("Failed to start audio stream: {}", e))?;
+    Ok((stream, device_name))
 }
 
 /// Zero-allocation chunked format converter using a fixed stack scratch buffer.
+/// Batches both `<= 8` and `> 8` channel layouts cleanly (avoiding per-frame locking).
 fn render_converted<T: Copy>(
     out: &mut [T],
     channels: usize,
@@ -204,10 +220,12 @@ fn render_converted<T: Copy>(
     mixer: &Mixer,
     convert: impl Fn(f32) -> T,
 ) {
+    if channels == 0 || out.is_empty() {
+        return;
+    }
     let mut scratch = [0.0f32; 512];
-    let effective_ch = channels.min(8).max(1);
-    let max_chunk_samples = (scratch.len() / effective_ch) * effective_ch;
     if channels <= 8 {
+        let max_chunk_samples = (scratch.len() / channels) * channels;
         for chunk in out.chunks_mut(max_chunk_samples) {
             let n = chunk.len();
             mixer.render(&mut scratch[..n], channels, sample_rate);
@@ -216,14 +234,47 @@ fn render_converted<T: Copy>(
             }
         }
     } else {
-        for frame in out.chunks_mut(channels) {
-            mixer.render(&mut scratch[..2], 2, sample_rate);
-            frame[0] = convert(scratch[0]);
-            frame[1] = convert(scratch[1]);
-            let silence = convert(0.0);
-            for extra in &mut frame[2..] {
-                *extra = silence;
+        let max_stereo_frames = scratch.len() / 2;
+        let max_out_samples = max_stereo_frames * channels;
+        let silence = convert(0.0);
+        for out_chunk in out.chunks_mut(max_out_samples) {
+            let frame_count = out_chunk.len() / channels;
+            if frame_count == 0 {
+                for sample in out_chunk.iter_mut() {
+                    *sample = silence;
+                }
+                break;
+            }
+            let stereo_samples = frame_count * 2;
+            mixer.render(&mut scratch[..stereo_samples], 2, sample_rate);
+            for (frame_idx, frame) in out_chunk.chunks_mut(channels).enumerate() {
+                if frame.len() < channels {
+                    frame.fill(silence);
+                    break;
+                }
+                let base = frame_idx * 2;
+                frame[0] = convert(scratch[base]);
+                frame[1] = convert(scratch[base + 1]);
+                for extra in &mut frame[2..] {
+                    *extra = silence;
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_converted_batches_high_channel_counts_cleanly() {
+        let mixer = Mixer::new();
+        // 300 frames * 10 channels > 256-frame scratch batch, exercises multi-batch chunking.
+        let mut out = vec![99i16; 300 * 10];
+        render_converted(&mut out, 10, 48_000, &mixer, |s| {
+            (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+        });
+        assert!(out.iter().all(|&v| v == 0));
     }
 }

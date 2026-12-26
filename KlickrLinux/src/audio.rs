@@ -79,13 +79,16 @@ fn supervisor_loop(
     let mut backoff = Duration::from_millis(500);
 
     while !stop_flag.load(Ordering::Acquire) {
+        // Clear any prior rebuild flag before opening the stream so an error callback
+        // firing during or immediately after stream creation is never lost.
+        let (lock, _) = &*rebuild_signal;
+        if let Ok(mut needs_rebuild) = lock.lock() {
+            *needs_rebuild = false;
+        }
+
         let stream = match build_default_stream(Arc::clone(&mixer), Arc::clone(&rebuild_signal)) {
             Ok(stream) => {
                 backoff = Duration::from_millis(500);
-                let (lock, _) = &*rebuild_signal;
-                if let Ok(mut needs_rebuild) = lock.lock() {
-                    *needs_rebuild = false;
-                }
                 stream
             }
             Err(_) => {

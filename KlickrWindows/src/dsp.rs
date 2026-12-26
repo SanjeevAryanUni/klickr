@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use hound::{SampleFormat, WavReader};
 
 use crate::config::AppConfig;
-use crate::keygroup::{KeyGroup, KeyPhase};
+use crate::keygroup::{vk, KeyGroup, KeyPhase};
 use crate::pack::SoundPack;
 use crate::velocity::{compute_gain, VelocityTier};
 
@@ -15,6 +15,24 @@ const MAX_BUFFER_SECONDS: u32 = 10;
 const MASTER_HEADROOM: f32 = 0.82; // ~-1.7 dB headroom before soft tanh limiter
 const OUTPUT_CEILING: f32 = 0.98; // ~-0.18 dBFS true-peak ceiling after tanh saturation
 const TILT_CUTOFF_HZ: f32 = 1200.0;
+const MAX_REVERB_MIX: f64 = 0.25;
+
+// Pre-allocated maximum delay buffer sizes (supports up to 192 kHz with zero render allocations).
+const COMB1_MAX_LEN: usize = 4096;
+const COMB2_MAX_LEN: usize = 8192;
+const ALLPASS_MAX_LEN: usize = 2048;
+
+/// Snapshot of the most recent triggered keystroke for live UI telemetry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TelemetrySnapshot {
+    pub seq: u64,
+    pub group: KeyGroup,
+    pub phase: KeyPhase,
+    pub tier: VelocityTier,
+    pub velocity_multiplier: f64,
+    pub active_voices: usize,
+    pub timestamp_sec: f64,
+}
 
 /// Decoded interleaved stereo `f32` PCM buffer.
 #[derive(Debug, Clone)]
@@ -278,6 +296,203 @@ impl Voice {
     }
 }
 
+struct CombFilter {
+    buf: Vec<f32>,
+    idx: usize,
+    len: usize,
+    lp: f32,
+    feedback: f32,
+    damp: f32,
+}
+
+impl CombFilter {
+    fn new(max_len: usize, default_len: usize, feedback: f32, damp: f32) -> Self {
+        Self {
+            buf: vec![0.0; max_len],
+            idx: 0,
+            len: default_len.clamp(1, max_len),
+            lp: 0.0,
+            feedback,
+            damp,
+        }
+    }
+
+    fn set_delay_len(&mut self, len: usize) {
+        let clamped = len.clamp(1, self.buf.len());
+        if clamped != self.len {
+            self.len = clamped;
+            self.idx = 0;
+            self.lp = 0.0;
+            self.buf.fill(0.0);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.idx = 0;
+        self.lp = 0.0;
+        self.buf.fill(0.0);
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        let delayed = self.buf[self.idx];
+        self.lp = delayed * (1.0 - self.damp) + self.lp * self.damp;
+        if !self.lp.is_finite() || self.lp.abs() < 1e-7 {
+            self.lp = 0.0;
+        }
+        let next = input + self.lp * self.feedback;
+        self.buf[self.idx] = if next.is_finite() && next.abs() >= 1e-7 {
+            next
+        } else {
+            0.0
+        };
+        self.idx += 1;
+        if self.idx >= self.len {
+            self.idx = 0;
+        }
+        delayed
+    }
+}
+
+struct AllpassFilter {
+    buf: Vec<f32>,
+    idx: usize,
+    len: usize,
+    gain: f32,
+}
+
+impl AllpassFilter {
+    fn new(max_len: usize, default_len: usize, gain: f32) -> Self {
+        Self {
+            buf: vec![0.0; max_len],
+            idx: 0,
+            len: default_len.clamp(1, max_len),
+            gain,
+        }
+    }
+
+    fn set_delay_len(&mut self, len: usize) {
+        let clamped = len.clamp(1, self.buf.len());
+        if clamped != self.len {
+            self.len = clamped;
+            self.idx = 0;
+            self.buf.fill(0.0);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.idx = 0;
+        self.buf.fill(0.0);
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        let delayed = self.buf[self.idx];
+        let v = input + delayed * self.gain;
+        self.buf[self.idx] = if v.is_finite() && v.abs() >= 1e-7 {
+            v
+        } else {
+            0.0
+        };
+        self.idx += 1;
+        if self.idx >= self.len {
+            self.idx = 0;
+        }
+        let out = delayed - v * self.gain;
+        if out.is_finite() && out.abs() >= 1e-7 {
+            out
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Lightweight 2-comb + 1-allpass stereo Schroeder small-room reverb with fixed pre-allocated buffers.
+struct StereoReverb {
+    comb_l1: CombFilter,
+    comb_l2: CombFilter,
+    comb_r1: CombFilter,
+    comb_r2: CombFilter,
+    allpass_l: AllpassFilter,
+    allpass_r: AllpassFilter,
+    configured_rate: u32,
+    tail_active: bool,
+    quiet_samples: usize,
+}
+
+impl StereoReverb {
+    fn new() -> Self {
+        Self {
+            comb_l1: CombFilter::new(COMB1_MAX_LEN, 743, 0.74, 0.35),
+            comb_l2: CombFilter::new(COMB2_MAX_LEN, 1109, 0.78, 0.35),
+            comb_r1: CombFilter::new(COMB1_MAX_LEN, 773, 0.74, 0.35),
+            comb_r2: CombFilter::new(COMB2_MAX_LEN, 1153, 0.78, 0.35),
+            allpass_l: AllpassFilter::new(ALLPASS_MAX_LEN, 227, 0.50),
+            allpass_r: AllpassFilter::new(ALLPASS_MAX_LEN, 241, 0.50),
+            configured_rate: 48_000,
+            tail_active: false,
+            quiet_samples: 0,
+        }
+    }
+
+    fn configure_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.clamp(8_000, 192_000);
+        if sr == self.configured_rate {
+            return;
+        }
+        self.configured_rate = sr;
+        let scale = sr as f64 / 48_000.0;
+        let scaled = |base_48k: usize| -> usize {
+            ((base_48k as f64 * scale).round() as usize).max(16)
+        };
+        self.comb_l1.set_delay_len(scaled(743));
+        self.comb_l2.set_delay_len(scaled(1109));
+        self.comb_r1.set_delay_len(scaled(773));
+        self.comb_r2.set_delay_len(scaled(1153));
+        self.allpass_l.set_delay_len(scaled(227));
+        self.allpass_r.set_delay_len(scaled(241));
+        self.tail_active = false;
+        self.quiet_samples = 0;
+    }
+
+    fn clear(&mut self) {
+        self.comb_l1.clear();
+        self.comb_l2.clear();
+        self.comb_r1.clear();
+        self.comb_r2.clear();
+        self.allpass_l.clear();
+        self.allpass_r.clear();
+        self.tail_active = false;
+        self.quiet_samples = 0;
+    }
+
+    #[inline]
+    fn process_sample(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let feed_l = in_l * 0.75 + in_r * 0.25;
+        let feed_r = in_r * 0.75 + in_l * 0.25;
+
+        let c_l = (self.comb_l1.process(feed_l) + self.comb_l2.process(feed_l)) * 0.5;
+        let c_r = (self.comb_r1.process(feed_r) + self.comb_r2.process(feed_r)) * 0.5;
+
+        let wet_l = self.allpass_l.process(c_l);
+        let wet_r = self.allpass_r.process(c_r);
+
+        if in_l.abs() > 1e-6 || in_r.abs() > 1e-6 || wet_l.abs() > 1e-5 || wet_r.abs() > 1e-5 {
+            self.tail_active = true;
+            self.quiet_samples = 0;
+        } else if self.tail_active {
+            self.quiet_samples = self.quiet_samples.saturating_add(1);
+            // Wait a full longest-comb + allpass cycle of silence before clearing tail state.
+            let settle_window = self.comb_r2.len + self.allpass_r.len + 64;
+            if self.quiet_samples >= settle_window {
+                self.clear();
+            }
+        }
+
+        (wet_l, wet_r)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct RoundRobinState {
     next_index: usize,
@@ -290,9 +505,13 @@ struct MixerState {
     preview_voice: Voice,
     round_robin: [RoundRobinState; 12], // 6 groups * 2 phases
     tone_balance: f32,
+    reverb_mix: f32,
+    reverb: StereoReverb,
     lp_l: f32,
     lp_r: f32,
     seq: u64,
+    telemetry_seq: u64,
+    telemetry: Option<TelemetrySnapshot>,
     rng_state: u64,
 }
 
@@ -304,11 +523,45 @@ impl MixerState {
             preview_voice: Voice::default(),
             round_robin: [RoundRobinState::default(); 12],
             tone_balance: 0.0,
+            reverb_mix: 0.0,
+            reverb: StereoReverb::new(),
             lp_l: 0.0,
             lp_r: 0.0,
             seq: 0,
+            telemetry_seq: 0,
+            telemetry: None,
             rng_state: 0xD1B5_4A32_D192_ED03,
         }
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.voices.iter().any(|v| v.active)
+            && !self.preview_voice.active
+            && !self.reverb.tail_active
+    }
+
+    fn active_voice_count(&self) -> usize {
+        self.voices.iter().filter(|v| v.active).count()
+    }
+
+    fn record_telemetry_locked(
+        &mut self,
+        group: KeyGroup,
+        phase: KeyPhase,
+        tier: VelocityTier,
+        velocity_multiplier: f64,
+        timestamp_sec: f64,
+    ) {
+        self.telemetry_seq = self.telemetry_seq.wrapping_add(1);
+        self.telemetry = Some(TelemetrySnapshot {
+            seq: self.telemetry_seq,
+            group,
+            phase,
+            tier,
+            velocity_multiplier,
+            active_voices: self.active_voice_count(),
+            timestamp_sec,
+        });
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -428,6 +681,77 @@ impl Mixer {
         }
     }
 
+    pub fn set_reverb_mix(&self, mix: f64) {
+        let clamped = if mix.is_finite() {
+            mix.clamp(0.0, MAX_REVERB_MIX) as f32
+        } else {
+            0.0
+        };
+        if let Ok(mut guard) = self.state.lock() {
+            guard.reverb_mix = clamped;
+            if clamped <= 0.0001 {
+                guard.reverb.clear();
+            }
+        }
+    }
+
+    pub fn reverb_mix(&self) -> f64 {
+        self.state
+            .lock()
+            .map(|g| g.reverb_mix as f64)
+            .unwrap_or(0.0)
+    }
+
+    /// Records a keystroke telemetry snapshot explicitly (e.g., with caller uptime timestamp).
+    pub fn record_telemetry(
+        &self,
+        group: KeyGroup,
+        phase: KeyPhase,
+        tier: VelocityTier,
+        velocity_multiplier: f64,
+        timestamp_sec: f64,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.record_telemetry_locked(
+                group,
+                phase,
+                tier,
+                velocity_multiplier,
+                timestamp_sec,
+            );
+        }
+    }
+
+    /// Returns the most recent telemetry snapshot once at least one key has triggered.
+    pub fn telemetry(&self) -> Option<TelemetrySnapshot> {
+        let guard = self.state.lock().ok()?;
+        guard.telemetry.map(|mut snap| {
+            snap.active_voices = guard.active_voice_count();
+            snap
+        })
+    }
+
+    /// Returns `true` when no typing voice, preview voice, or reverb tail is active.
+    pub fn is_idle(&self) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.is_idle())
+            .unwrap_or(false)
+    }
+
+    /// Triggers a representative test keystroke (`Alpha`, `Press`, `Hard`, `vk::G`) bypassing mute.
+    pub fn trigger_test_stroke(&self, config: &AppConfig) {
+        self.trigger_key(
+            KeyGroup::Alpha,
+            KeyPhase::Press,
+            VelocityTier::Hard,
+            vk::G,
+            1.0,
+            config,
+            true,
+        );
+    }
+
     /// Triggers a keystroke sound on one of the 16 typing voices.
     pub fn trigger_key(
         &self,
@@ -488,6 +812,7 @@ impl Mixer {
         guard.seq = guard.seq.wrapping_add(1);
         let seq = guard.seq;
         guard.voices[voice_idx].start(buf, rate, pan, gain, seq);
+        guard.record_telemetry_locked(group, phase, tier, volume_multiplier, 0.0);
     }
 
     /// Plays a buffer on the isolated preview slot without disturbing the active pack or typing voices.
@@ -504,7 +829,8 @@ impl Mixer {
     }
 
     /// Renders interleaved audio frames directly into `out`.
-    /// Strictly zero heap allocations; uses `try_lock` so the audio callback never blocks.
+    /// Strictly zero heap allocations; bypasses DSP when idle and uses `try_lock`
+    /// so the audio callback never blocks.
     pub fn render(&self, out: &mut [f32], channels: usize, sample_rate: u32) {
         if channels == 0 {
             return;
@@ -513,10 +839,19 @@ impl Mixer {
             out.fill(0.0);
             return;
         };
+        let state = &mut *guard;
 
+        if state.is_idle() {
+            state.lp_l = 0.0;
+            state.lp_r = 0.0;
+            out.fill(0.0);
+            return;
+        }
+
+        state.reverb.configure_sample_rate(sample_rate);
         let sr = (sample_rate.max(1)) as f64;
         let alpha = 1.0 - (-2.0 * std::f32::consts::PI * TILT_CUTOFF_HZ / sr as f32).exp();
-        let tone = guard.tone_balance;
+        let tone = state.tone_balance;
         let (low_gain, high_gain) = if tone < 0.0 {
             let amt = -tone;
             (1.0 + amt * 0.65, 1.0 - amt * 0.55)
@@ -524,20 +859,26 @@ impl Mixer {
             (1.0 - tone * 0.55, 1.0 + tone * 0.65)
         };
 
-        let mut lp_l = guard.lp_l;
-        let mut lp_r = guard.lp_r;
+        let reverb_mix = state.reverb_mix;
+        let reverb_enabled = reverb_mix > 0.0001;
+        if !reverb_enabled && state.reverb.tail_active {
+            state.reverb.clear();
+        }
+
+        let mut lp_l = state.lp_l;
+        let mut lp_r = state.lp_r;
 
         for frame in out.chunks_mut(channels) {
             let mut sum_l = 0.0f32;
             let mut sum_r = 0.0f32;
 
-            for voice in &mut guard.voices {
+            for voice in &mut state.voices {
                 if let Some((l, r)) = voice.next_sample(sr) {
                     sum_l += l;
                     sum_r += r;
                 }
             }
-            if let Some((l, r)) = guard.preview_voice.next_sample(sr) {
+            if let Some((l, r)) = state.preview_voice.next_sample(sr) {
                 sum_l += l;
                 sum_r += r;
             }
@@ -552,8 +893,23 @@ impl Mixer {
             // 1-pole tilt EQ (Thock <-> Clack). At tone == 0.0, low + high == sum cleanly.
             lp_l += alpha * (sum_l - lp_l);
             lp_r += alpha * (sum_r - lp_r);
-            let out_l = (lp_l * low_gain + (sum_l - lp_l) * high_gain).tanh() * OUTPUT_CEILING;
-            let out_r = (lp_r * low_gain + (sum_r - lp_r) * high_gain).tanh() * OUTPUT_CEILING;
+            let eq_l = lp_l * low_gain + (sum_l - lp_l) * high_gain;
+            let eq_r = lp_r * low_gain + (sum_r - lp_r) * high_gain;
+
+            let (mixed_l, mixed_r) = if reverb_enabled {
+                let (wet_l, wet_r) = state.reverb.process_sample(eq_l, eq_r);
+                let dry_scale = 1.0 - reverb_mix * 0.35;
+                let wet_scale = reverb_mix * 1.15;
+                (
+                    eq_l * dry_scale + wet_l * wet_scale,
+                    eq_r * dry_scale + wet_r * wet_scale,
+                )
+            } else {
+                (eq_l, eq_r)
+            };
+
+            let out_l = mixed_l.tanh() * OUTPUT_CEILING;
+            let out_r = mixed_r.tanh() * OUTPUT_CEILING;
 
             if channels == 1 || frame.len() < 2 {
                 frame[0] = (out_l + out_r) * 0.5;
@@ -566,14 +922,22 @@ impl Mixer {
             }
         }
 
-        guard.lp_l = if lp_l.is_finite() { lp_l } else { 0.0 };
-        guard.lp_r = if lp_r.is_finite() { lp_r } else { 0.0 };
+        state.lp_l = if lp_l.is_finite() && lp_l.abs() >= 1e-7 {
+            lp_l
+        } else {
+            0.0
+        };
+        state.lp_r = if lp_r.is_finite() && lp_r.abs() >= 1e-7 {
+            lp_r
+        } else {
+            0.0
+        };
     }
 
     pub fn active_voice_count(&self) -> usize {
         self.state
             .lock()
-            .map(|g| g.voices.iter().filter(|v| v.active).count())
+            .map(|g| g.active_voice_count())
             .unwrap_or(0)
     }
 }
@@ -581,7 +945,6 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keygroup::vk;
 
     fn make_dc_buffer(sample_rate: u32, frames: usize, value: f32) -> Arc<PcmBuffer> {
         let mut data = Vec::with_capacity(frames * 2);
@@ -776,6 +1139,142 @@ mod tests {
             }
             prev = Some(idx);
         }
+    }
+
+    #[test]
+    fn zero_voice_idle_bypass_zeroes_buffer_and_tracks_state() {
+        let mixer = Mixer::new();
+        assert!(mixer.is_idle());
+
+        let mut out = vec![99.0f32; 128];
+        mixer.render(&mut out, 2, 48_000);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // Trigger a short 16-frame voice, verify !is_idle() until drained.
+        mixer.set_pack(make_single_pack("short", make_dc_buffer(48_000, 16, 0.5)));
+        let cfg = AppConfig {
+            volume: 1.0,
+            spatial_audio: false,
+            pitch_variation: false,
+            ..AppConfig::default()
+        };
+        mixer.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Hard, vk::G, 1.0, &cfg, false);
+        assert!(!mixer.is_idle());
+
+        let mut played = vec![0.0f32; 64 * 2];
+        mixer.render(&mut played, 2, 48_000);
+        assert!(played[0] > 0.1);
+        assert!(mixer.is_idle(), "with reverb off, mixer returns idle once voice ends");
+
+        let mut dirty = vec![f32::NAN; 64];
+        mixer.render(&mut dirty, 2, 48_000);
+        assert!(dirty.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn reverb_mix_clamping_rejects_invalid_and_bounds_range() {
+        let mixer = Mixer::new();
+        assert_eq!(mixer.reverb_mix(), 0.0);
+
+        mixer.set_reverb_mix(-0.5);
+        assert_eq!(mixer.reverb_mix(), 0.0);
+
+        mixer.set_reverb_mix(0.9);
+        assert!((mixer.reverb_mix() - 0.25).abs() < 1e-6);
+
+        mixer.set_reverb_mix(0.14);
+        assert!((mixer.reverb_mix() - 0.14).abs() < 1e-6);
+
+        mixer.set_reverb_mix(f64::NAN);
+        assert_eq!(mixer.reverb_mix(), 0.0);
+    }
+
+    #[test]
+    fn reverb_produces_tail_energy_and_settles_back_to_idle() {
+        let cfg = AppConfig {
+            volume: 1.0,
+            spatial_audio: false,
+            pitch_variation: false,
+            ..AppConfig::default()
+        };
+        let impulse = make_sine_buffer(48_000, 32, 1000.0, 0.8);
+
+        // Dry reference has zero energy after the 32-frame impulse finishes.
+        let dry_mixer = Mixer::new();
+        dry_mixer.set_pack(make_single_pack("imp", Arc::clone(&impulse)));
+        dry_mixer.set_reverb_mix(0.0);
+        dry_mixer.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Slam, vk::G, 1.0, &cfg, false);
+        let mut dry_head = vec![0.0f32; 256 * 2];
+        dry_mixer.render(&mut dry_head, 2, 48_000);
+        let mut dry_tail = vec![0.0f32; 2048 * 2];
+        dry_mixer.render(&mut dry_tail, 2, 48_000);
+        let dry_tail_energy: f32 = dry_tail.iter().map(|s| s * s).sum();
+        assert_eq!(dry_tail_energy, 0.0);
+        assert!(dry_mixer.is_idle());
+
+        // Wet reverb carries audible tail energy after the dry burst ends, then settles to idle.
+        let wet_mixer = Mixer::new();
+        wet_mixer.set_pack(make_single_pack("imp", impulse));
+        wet_mixer.set_reverb_mix(0.25);
+        wet_mixer.trigger_key(KeyGroup::Alpha, KeyPhase::Press, VelocityTier::Slam, vk::G, 1.0, &cfg, false);
+        let mut wet_head = vec![0.0f32; 256 * 2];
+        wet_mixer.render(&mut wet_head, 2, 48_000);
+        assert!(!wet_mixer.is_idle(), "reverb tail keeps mixer active after dry voice ends");
+
+        let mut wet_tail = vec![0.0f32; 2048 * 2];
+        wet_mixer.render(&mut wet_tail, 2, 48_000);
+        let wet_tail_energy: f32 = wet_tail.iter().map(|s| s * s).sum();
+        assert!(
+            wet_tail_energy > 1e-4,
+            "expected audible reverb tail energy, got {wet_tail_energy}"
+        );
+        assert!(wet_tail.iter().all(|s| s.is_finite() && s.abs() < 1.0));
+
+        // Render enough silent blocks for the small-room tail to settle below -100 dBFS.
+        let mut drain = vec![0.0f32; 4096 * 2];
+        for _ in 0..24 {
+            wet_mixer.render(&mut drain, 2, 48_000);
+        }
+        assert!(wet_mixer.is_idle(), "reverb tail should settle cleanly to idle");
+    }
+
+    #[test]
+    fn telemetry_snapshot_tracks_triggers_test_stroke_and_explicit_records() {
+        let mixer = Mixer::new();
+        assert!(mixer.telemetry().is_none());
+
+        mixer.set_pack(make_single_pack("t", make_dc_buffer(48_000, 32, 0.5)));
+        let muted_cfg = AppConfig {
+            is_enabled: false,
+            volume: 0.8,
+            pitch_variation: false,
+            ..AppConfig::default()
+        };
+
+        // Test stroke bypasses mute and records telemetry.
+        mixer.trigger_test_stroke(&muted_cfg);
+        let snap1 = mixer.telemetry().expect("telemetry after test stroke");
+        assert_eq!(snap1.seq, 1);
+        assert_eq!(snap1.group, KeyGroup::Alpha);
+        assert_eq!(snap1.phase, KeyPhase::Press);
+        assert_eq!(snap1.tier, VelocityTier::Hard);
+        assert_eq!(snap1.active_voices, 1);
+
+        // Drain voice and confirm active_voices drops to 0.
+        let mut out = vec![0.0f32; 64 * 2];
+        mixer.render(&mut out, 2, 48_000);
+        let snap_after_drain = mixer.telemetry().expect("telemetry remains available");
+        assert_eq!(snap_after_drain.active_voices, 0);
+
+        // Explicit record_telemetry preserves timestamp and advances seq.
+        mixer.record_telemetry(KeyGroup::Space, KeyPhase::Release, VelocityTier::Slam, 1.02, 42.5);
+        let snap2 = mixer.telemetry().expect("telemetry after explicit record");
+        assert!(snap2.seq > snap1.seq);
+        assert_eq!(snap2.group, KeyGroup::Space);
+        assert_eq!(snap2.phase, KeyPhase::Release);
+        assert_eq!(snap2.tier, VelocityTier::Slam);
+        assert!((snap2.velocity_multiplier - 1.02).abs() < 1e-6);
+        assert!((snap2.timestamp_sec - 42.5).abs() < 1e-6);
     }
 
     #[test]

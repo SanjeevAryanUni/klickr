@@ -289,15 +289,14 @@ fn handle_key_event(
     // Always track Ctrl+Shift+M modifier state so the hotkey can both mute and unmute.
     let hotkey_triggered = guard.hotkey.process(vk_code, is_down, is_repeat);
     if cfg.hotkey_enabled && hotkey_triggered {
-        let mut next_cfg = cfg.clone();
-        next_cfg.is_enabled = !next_cfg.is_enabled;
-        if !next_cfg.is_enabled {
+        let target_enabled = !cfg.is_enabled;
+        if !target_enabled {
             guard.keys.reset();
             guard.velocity.reset();
         }
         drop(guard);
 
-        state.update_config(next_cfg.clone());
+        let next_cfg = state.toggle_enabled_from_disk(target_enabled);
         if !next_cfg.is_enabled {
             state.set_status(AppStatus::Muted);
             eprintln!("[klickr] Muted");

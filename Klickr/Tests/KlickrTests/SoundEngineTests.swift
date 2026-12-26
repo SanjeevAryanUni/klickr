@@ -77,6 +77,88 @@ final class SoundEngineTests: XCTestCase {
         let reloaded = AppSettings(userDefaults: defaults, managesSystemService: false)
         XCTAssertEqual(reloaded.snapshot(), settings.snapshot())
         XCTAssertNil(reloaded.lastLaunchAtLoginError)
+
+        // Reset all defaults restores factory settings cleanly
+        reloaded.isEnabled = false
+        reloaded.volume = 0.25
+        reloaded.selectedPackId = "custom-pack"
+        reloaded.velocityMode = .fixed
+        reloaded.toneBalance = 0.8
+        reloaded.releaseEnabled = false
+        reloaded.releaseVolume = 0.1
+        reloaded.spatialAudio = false
+        reloaded.spatialWidth = 0.1
+        reloaded.reverbMix = 0.2
+        reloaded.pitchVariation = false
+        reloaded.playModifierKeys = false
+        reloaded.playKeyRepeat = true
+        reloaded.autoMuteOnMic = false
+        reloaded.hotkeyEnabled = false
+        reloaded.toggleExclusion(bundleId: "com.example.App")
+
+        reloaded.resetAllDefaults()
+        XCTAssertTrue(reloaded.isEnabled)
+        XCTAssertEqual(reloaded.volume, AppSettings.defaultVolume, accuracy: 0.0001)
+        XCTAssertEqual(reloaded.selectedPackId, AppSettings.defaultPackId)
+        XCTAssertEqual(reloaded.velocityMode, .accelerometer)
+        XCTAssertEqual(reloaded.toneBalance, AppSettings.defaultToneBalance, accuracy: 0.0001)
+        XCTAssertTrue(reloaded.releaseEnabled)
+        XCTAssertEqual(reloaded.releaseVolume, AppSettings.defaultReleaseVolume, accuracy: 0.0001)
+        XCTAssertTrue(reloaded.spatialAudio)
+        XCTAssertEqual(reloaded.spatialWidth, AppSettings.defaultSpatialWidth, accuracy: 0.0001)
+        XCTAssertEqual(reloaded.reverbMix, AppSettings.defaultReverbMix, accuracy: 0.0001)
+        XCTAssertTrue(reloaded.pitchVariation)
+        XCTAssertTrue(reloaded.playModifierKeys)
+        XCTAssertFalse(reloaded.playKeyRepeat)
+        XCTAssertTrue(reloaded.autoMuteOnMic)
+        XCTAssertTrue(reloaded.hotkeyEnabled)
+        XCTAssertTrue(reloaded.excludedBundleIds.isEmpty)
+
+        // Stale Launch at Login errors clear on .enabled and .notRegistered
+        XCTAssertNil(AppSettings.nextLaunchAtLoginError(
+            current: AppSettings.launchAtLoginApprovalMessage,
+            isEnabled: false,
+            isNotRegistered: true,
+            requiresApproval: false
+        ))
+        XCTAssertNil(AppSettings.nextLaunchAtLoginError(
+            current: "Old error",
+            isEnabled: true,
+            isNotRegistered: false,
+            requiresApproval: false
+        ))
+        XCTAssertEqual(
+            AppSettings.nextLaunchAtLoginError(
+                current: nil,
+                isEnabled: false,
+                isNotRegistered: false,
+                requiresApproval: true
+            ),
+            AppSettings.launchAtLoginApprovalMessage
+        )
+        XCTAssertEqual(
+            AppSettings.nextLaunchAtLoginError(
+                current: "Transient error",
+                isEnabled: false,
+                isNotRegistered: false,
+                requiresApproval: false
+            ),
+            "Transient error"
+        )
+    }
+
+    func testSoundPackLoaderSkipsOversizedManifest() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("klickr-big-manifest-\(UUID().uuidString)")
+        let packDir = tmpDir.appendingPathComponent("oversized")
+        try fm.createDirectory(at: packDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let oversizedData = Data(repeating: 0x20, count: Int(SoundPackLoader.maxManifestBytes) + 1)
+        try oversizedData.write(to: packDir.appendingPathComponent("manifest.json"))
+
+        let loaded = SoundPackLoader.shared.loadPacks(from: tmpDir, isCustom: true)
+        XCTAssertTrue(loaded.isEmpty)
     }
 
     func testSoundEngineMuteMissingBufferAndPreviewIsolation() throws {

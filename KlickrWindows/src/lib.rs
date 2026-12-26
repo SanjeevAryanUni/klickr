@@ -1,7 +1,8 @@
-//! Cross-platform core modules for Klickr on Windows.
+//! Cross-platform core modules for Klickr on Windows (and shared with `KlickrLinux`).
 //!
-//! All audio mixing, velocity classification, virtual-key mapping, pack loading,
-//! and configuration persistence live in pure Rust so `cargo test` runs on any OS.
+//! All audio mixing, telemetry tracking, velocity classification, virtual-key mapping,
+//! Schema v2 pack loading/import, and configuration persistence live in pure Rust so
+//! `cargo test` runs on any OS.
 
 pub mod config;
 pub mod dsp;

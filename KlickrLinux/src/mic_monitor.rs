@@ -1,14 +1,17 @@
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::mic_parse::{is_alsa_capture_running, is_capture_pcm_dir_name, is_wpctl_capture_active};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const WPCTL_TIMEOUT: Duration = Duration::from_secs(2);
+const WPCTL_POLL_STEP: Duration = Duration::from_millis(25);
 const PROC_ASOUND: &str = "/proc/asound";
 
 /// Polls ALSA kernel status and PipeWire `wpctl status` (strictly read-only)
@@ -141,17 +144,57 @@ pub fn is_mic_active_alsa() -> bool {
     false
 }
 
-fn probe_wpctl_status() -> Option<String> {
-    let output = Command::new("wpctl")
-        .arg("status")
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = cmd
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+
+    let reader_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(WPCTL_POLL_STEP);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let status = status?;
+    if !status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    let bytes = reader_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Some(bytes)
+}
+
+fn probe_wpctl_status() -> Option<String> {
+    let mut cmd = Command::new("wpctl");
+    cmd.arg("status").env("LC_ALL", "C");
+    let bytes = run_command_with_timeout(&mut cmd, WPCTL_TIMEOUT)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub fn is_mic_active_wpctl() -> bool {
@@ -171,4 +214,27 @@ pub fn availability_summary() -> (bool, bool, bool) {
         .map(is_wpctl_capture_active)
         .unwrap_or(false);
     (has_alsa, has_wpctl, alsa_active || wpctl_active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_timeout_returns_output_for_fast_command() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf ok"]);
+        let out = run_command_with_timeout(&mut cmd, Duration::from_secs(2));
+        assert_eq!(out.as_deref(), Some(b"ok".as_slice()));
+    }
+
+    #[test]
+    fn command_timeout_kills_stalled_process_promptly() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let started = Instant::now();
+        let out = run_command_with_timeout(&mut cmd, Duration::from_millis(120));
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 }

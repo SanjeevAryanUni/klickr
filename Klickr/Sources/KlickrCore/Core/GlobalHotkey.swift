@@ -1,10 +1,13 @@
 import Foundation
 import Carbon
+import Combine
 
 /// Registers the global ⌘⇧M mute toggle hotkey via Carbon `RegisterEventHotKey`.
 /// Requires no Accessibility or Input Monitoring permissions and uses zero polling.
-public final class GlobalHotkey: @unchecked Sendable {
+public final class GlobalHotkey: ObservableObject, @unchecked Sendable {
     public static let shared = GlobalHotkey()
+
+    @Published public private(set) var registrationError: String? = nil
 
     private static let hotKeySignature: OSType = 0x4B4C_434B // 'KLCK'
     private static let muteHotKeyID: UInt32 = 1
@@ -83,6 +86,11 @@ public final class GlobalHotkey: @unchecked Sendable {
             lock.lock()
             hotKeyRef = ref
             lock.unlock()
+            publishRegistrationError(nil)
+        } else if status == OSStatus(eventHotKeyExistsErr) {
+            publishRegistrationError("⌘⇧M conflicts with another app’s shortcut.")
+        } else {
+            publishRegistrationError("⌘⇧M hotkey unavailable (error \(status)).")
         }
     }
 
@@ -138,6 +146,8 @@ public final class GlobalHotkey: @unchecked Sendable {
             lock.lock()
             eventHandlerRef = ref
             lock.unlock()
+        } else {
+            publishRegistrationError("Could not register hotkey listener (error \(status)).")
         }
     }
 
@@ -154,6 +164,21 @@ public final class GlobalHotkey: @unchecked Sendable {
         }
         if let ref = currentHandler {
             RemoveEventHandler(ref)
+        }
+        publishRegistrationError(nil)
+    }
+
+    private func publishRegistrationError(_ message: String?) {
+        let apply: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            if self.registrationError != message {
+                self.registrationError = message
+            }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
         }
     }
 
