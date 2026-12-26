@@ -180,7 +180,7 @@ public struct PopoverView: View {
                 .labelsHidden()
                 .accessibilityLabel("Enable keyboard sounds")
                 .accessibilityValue(settings.isEnabled ? "On" : "Muted")
-                .help("Toggle keyboard sounds (⌘⇧M)")
+                .help(settings.hotkeyEnabled ? "Toggle keyboard sounds (\(settings.hotkeyDisplayString))" : "Toggle keyboard sounds")
         }
     }
 
@@ -231,7 +231,7 @@ public struct PopoverView: View {
                 Image(systemName: "speaker.slash.fill")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(.secondary)
-                Text("Muted — ⌘⇧M to resume")
+                Text(settings.hotkeyEnabled ? "Muted — \(settings.hotkeyDisplayString) to resume" : "Muted")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -622,6 +622,7 @@ public struct PopoverView: View {
     private func showVolumeZeroHint() {
         hintWorkItem?.cancel()
         volumeZeroHint = "Volume is 0%"
+        AccessibilityAnnouncer.announce("Volume is 0 percent. Raise Master Volume to hear playback.")
         let work = DispatchWorkItem {
             volumeZeroHint = nil
         }
@@ -664,6 +665,6 @@ public struct PopoverView: View {
     }
 
     private var shortVersionString: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0"
     }
 }

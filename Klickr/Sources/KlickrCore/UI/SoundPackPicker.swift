@@ -48,6 +48,7 @@ public struct SoundPackPicker: View {
     var onVolumeZeroPreview: (() -> Void)?
 
     @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var packLibrary = PackLibrary.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isSearchFocused: Bool
     @State private var searchText: String = ""
@@ -144,7 +145,7 @@ public struct SoundPackPicker: View {
                 .accessibilityLabel("Import custom sound pack")
             }
 
-            // Inline error / success banner
+            // Inline error / undo / success banner
             if let error = importError {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -172,6 +173,41 @@ public struct SoundPackPicker: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .stroke(Color.orange.opacity(0.32), lineWidth: 0.75)
+                )
+            } else if let rollback = packLibrary.pendingRollback {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.klickrWarningText)
+                    Text("Removed “\(rollback.pack.name)”")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Button("Undo") {
+                        undoCustomPackRemoval()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .accessibilityLabel("Undo removal of \(rollback.pack.name)")
+
+                    Button {
+                        packLibrary.commitPendingRemoval()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss undo banner")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(Color.orange.opacity(0.28), lineWidth: 0.75)
                 )
             } else if let success = importSuccessMessage {
                 HStack(spacing: 6) {
@@ -385,11 +421,13 @@ public struct SoundPackPicker: View {
                     selectedPackId = imported.id
                     onSelect(imported)
                     showTemporarySuccess("Imported “\(imported.name)”")
+                    AccessibilityAnnouncer.announce("Imported sound pack \(imported.name)")
                 }
             } catch {
                 await MainActor.run {
                     isImporting = false
                     importError = error.localizedDescription
+                    AccessibilityAnnouncer.announce("Sound pack import failed: \(error.localizedDescription)")
                 }
             }
         }
@@ -398,15 +436,33 @@ public struct SoundPackPicker: View {
     private func removeCustomPack(_ pack: SoundPack) {
         do {
             let wasSelected = (selectedPackId == pack.id)
-            try PackLibrary.shared.removeCustomPack(id: pack.id)
+            try PackLibrary.shared.beginTimedRemoval(id: pack.id, wasSelected: wasSelected, undoWindow: 5.0)
             importError = nil
+            importSuccessMessage = nil
             if wasSelected, let fallback = PackLibrary.shared.packs.first {
                 selectedPackId = fallback.id
                 onSelect(fallback)
             }
-            showTemporarySuccess("Removed “\(pack.name)”")
+            AccessibilityAnnouncer.announce("Removed sound pack \(pack.name). Undo available for 5 seconds.")
         } catch {
             importError = error.localizedDescription
+            AccessibilityAnnouncer.announce("Failed to remove sound pack: \(error.localizedDescription)")
+        }
+    }
+
+    private func undoCustomPackRemoval() {
+        do {
+            guard let restored = try PackLibrary.shared.undoPendingRemoval() else { return }
+            importError = nil
+            if restored.wasSelected {
+                selectedPackId = restored.pack.id
+                onSelect(restored.pack)
+            }
+            showTemporarySuccess("Restored “\(restored.pack.name)”")
+            AccessibilityAnnouncer.announce("Restored sound pack \(restored.pack.name)")
+        } catch {
+            importError = error.localizedDescription
+            AccessibilityAnnouncer.announce("Failed to restore sound pack: \(error.localizedDescription)")
         }
     }
 

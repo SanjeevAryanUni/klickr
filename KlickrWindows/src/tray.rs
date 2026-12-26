@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW,
+    GetMessageW, GetWindowLongPtrW, IsWindow, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
     TranslateMessage, GWLP_USERDATA, HICON, HMENU, HWND_BROADCAST, ICONINFO, MF_CHECKED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMESUSPEND, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
@@ -63,8 +63,11 @@ impl TrayHandle {
         self.stopping_from_main.store(true, Ordering::Release);
         let hwnd = self.state.tray_hwnd();
         if hwnd != 0 {
+            // SAFETY: Verify `hwnd` is still a valid Win32 window before posting `WM_CLOSE`.
             unsafe {
-                PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+                if IsWindow(hwnd as HWND) != 0 {
+                    PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+                }
             }
         }
         if let Some(handle) = self.handle.take() {
@@ -128,6 +131,7 @@ struct TrayContext {
     state: Arc<AppState>,
     hwnd: HWND,
     stopping_from_main: Arc<AtomicBool>,
+    cleaned_up: Cell<bool>,
     icons: RefCell<IconSet>,
     icon_size: Cell<i32>,
     high_contrast: Cell<bool>,
@@ -235,6 +239,7 @@ fn run_tray_loop(
             state: Arc::clone(&state),
             hwnd,
             stopping_from_main,
+            cleaned_up: Cell::new(false),
             icons: RefCell::new(icons),
             icon_size: Cell::new(icon_size),
             high_contrast: Cell::new(high_contrast),
@@ -255,14 +260,23 @@ fn run_tray_loop(
             DispatchMessageW(&msg);
         }
 
-        // Teardown strictly after the message loop exits.
-        hotkey::unregister_mute_hotkey(hwnd);
+        // Teardown strictly after the message loop exits, guarding against double-destroy
+        // if `WM_DESTROY` already ran before the loop terminated.
+        // SAFETY: `ctx` was allocated via `Box::into_raw` on this thread and is freed once below.
+        let ctx_ref = &*ctx;
+        if !ctx_ref.cleaned_up.replace(true) {
+            hotkey::unregister_mute_hotkey(hwnd);
+            remove_tray_icon(hwnd);
+        }
         state.set_tray_hwnd(0);
-        remove_tray_icon(hwnd);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if IsWindow(hwnd) != 0 {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
         let mut owned = Box::from_raw(ctx);
         owned.icons.get_mut().destroy();
-        DestroyWindow(hwnd);
+        if IsWindow(hwnd) != 0 {
+            DestroyWindow(hwnd);
+        }
     }
 }
 
@@ -355,17 +369,25 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_CLOSE => {
+            ctx.state.set_tray_hwnd(0);
             if !ctx.stopping_from_main.load(Ordering::Acquire) {
                 ctx.state.send_ui_command(UiCommand::Quit);
                 let pop_hwnd = ctx.state.popover_hwnd();
                 if pop_hwnd != 0 {
+                    // SAFETY: `pop_hwnd` is the active `eframe` popover window handle.
                     PostMessageW(pop_hwnd as HWND, WM_CLOSE, 0, 0);
                 }
             }
-            DestroyWindow(hwnd);
+            // Exit the loop so `run_tray_loop` removes the icon/hotkey and destroys `hwnd` once.
+            PostQuitMessage(0);
             0
         }
         WM_DESTROY => {
+            ctx.state.set_tray_hwnd(0);
+            if !ctx.cleaned_up.replace(true) {
+                hotkey::unregister_mute_hotkey(hwnd);
+                remove_tray_icon(hwnd);
+            }
             PostQuitMessage(0);
             0
         }
@@ -796,15 +818,20 @@ fn composite_tray_icon_pixels(status: AppStatus, size: i32, high_contrast: bool)
                 }
             }
 
-            let packed = ((dst[3] as u32) << 24)
-                | ((dst[0] as u32) << 16)
-                | ((dst[1] as u32) << 8)
-                | (dst[2] as u32);
-            out.push(packed);
+            out.push(pack_premultiplied_bgra(dst));
         }
     }
 
     out
+}
+
+/// Packs straight-alpha `[r, g, b, a]` into a Win32 premultiplied-alpha BGRA DIB pixel (`0xAARRGGBB`).
+fn pack_premultiplied_bgra(rgba: [u8; 4]) -> u32 {
+    let a = rgba[3] as u32;
+    let r = (rgba[0] as u32 * a + 127) / 255;
+    let g = (rgba[1] as u32 * a + 127) / 255;
+    let b = (rgba[2] as u32 * a + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
 }
 
 fn blend_over(dst: &mut [u8; 4], src: [u8; 4], coverage: f32) {
@@ -915,5 +942,26 @@ mod tests {
             format_tooltip(AppStatus::ExcludedApp, "discord.exe", 0.8),
             "Klickr — Paused (discord.exe)"
         );
+    }
+
+    #[test]
+    fn premultiplied_alpha_helper_scales_rgb_and_zeroes_transparent() {
+        assert_eq!(pack_premultiplied_bgra([255, 128, 64, 0]), 0x0000_0000);
+        assert_eq!(pack_premultiplied_bgra([255, 128, 64, 255]), 0xFFFF_8040);
+
+        let semi = pack_premultiplied_bgra([200, 100, 50, 128]);
+        assert_eq!((semi >> 24) & 0xFF, 128);
+        assert_eq!((semi >> 16) & 0xFF, 100);
+        assert_eq!((semi >> 8) & 0xFF, 50);
+        assert_eq!(semi & 0xFF, 25);
+
+        let muted = composite_tray_icon_pixels(AppStatus::Muted, 32, false);
+        for px in muted {
+            let a = (px >> 24) & 0xFF;
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            assert!(r <= a && g <= a && b <= a, "pixel 0x{px:08X} exceeds alpha");
+        }
     }
 }

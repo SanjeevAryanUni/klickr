@@ -215,6 +215,7 @@ impl AppState {
 
 #[derive(Debug, Default, PartialEq)]
 struct ConfigUpdates {
+    is_enabled: Option<bool>,
     pack_id: Option<String>,
     volume: Option<f64>,
     tone_balance: Option<f64>,
@@ -227,7 +228,8 @@ struct ConfigUpdates {
 
 impl ConfigUpdates {
     fn is_empty(&self) -> bool {
-        self.pack_id.is_none()
+        self.is_enabled.is_none()
+            && self.pack_id.is_none()
             && self.volume.is_none()
             && self.tone_balance.is_none()
             && self.velocity_mode.is_none()
@@ -238,6 +240,9 @@ impl ConfigUpdates {
     }
 
     fn apply_to(&self, cfg: &mut AppConfig) {
+        if let Some(enabled) = self.is_enabled {
+            cfg.is_enabled = enabled;
+        }
         if let Some(ref pack_id) = self.pack_id {
             cfg.selected_pack_id = pack_id.clone();
         }
@@ -269,6 +274,7 @@ impl ConfigUpdates {
 struct CliOptions {
     show_help: bool,
     show_version: bool,
+    show_status: bool,
     list_packs: bool,
     run_test: bool,
     install_service: bool,
@@ -281,6 +287,7 @@ impl CliOptions {
     fn has_standalone_command(&self) -> bool {
         self.show_help
             || self.show_version
+            || self.show_status
             || self.list_packs
             || self.run_test
             || self.install_service
@@ -313,6 +320,9 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         match flag {
             "--help" | "-h" => opts.show_help = true,
             "--version" | "-V" => opts.show_version = true,
+            "--status" => opts.show_status = true,
+            "--enable" => opts.updates.is_enabled = Some(true),
+            "--disable" => opts.updates.is_enabled = Some(false),
             "--list-packs" => opts.list_packs = true,
             "--test" => opts.run_test = true,
             "--install-service" => opts.install_service = true,
@@ -409,6 +419,9 @@ Running with no options starts the foreground daemon (Wayland-native via evdev
 Options:
   -h, --help                   Show this help text and exit
   -V, --version                Print version and exit
+      --status                 Print active state, pack, DSP settings, systemd, and audio/mic summary
+      --enable                 Enable keystroke sounds (updates config.json; live-reloaded)
+      --disable                Disable/mute keystroke sounds (updates config.json; live-reloaded)
       --list-packs             List built-in and custom Schema v2 sound packs
       --pack <id>              Select and persist sound pack
       --volume <0-100>         Set master volume percentage (0 = true silence)
@@ -454,6 +467,14 @@ fn list_packs(cfg: &AppConfig) {
 }
 
 fn apply_config_updates(opts: &CliOptions, cfg: &mut AppConfig) -> Result<(), String> {
+    apply_config_updates_to_path(opts, cfg, &config_file_path())
+}
+
+fn apply_config_updates_to_path(
+    opts: &CliOptions,
+    cfg: &mut AppConfig,
+    cfg_path: &Path,
+) -> Result<(), String> {
     if let Some(ref pack_id) = opts.updates.pack_id {
         let packs = pack_lookup::load_all_packs();
         if !packs.iter().any(|p| p.id == *pack_id) {
@@ -465,13 +486,41 @@ fn apply_config_updates(opts: &CliOptions, cfg: &mut AppConfig) -> Result<(), St
 
     opts.updates.apply_to(cfg);
     let clean = cfg.clone().sanitized();
-    let cfg_path = config_file_path();
     clean
-        .save_to_path(&cfg_path)
+        .save_to_path(cfg_path)
         .map_err(|e| format!("failed to save config {}: {e}", cfg_path.display()))?;
     *cfg = clean;
     println!("Saved config to {}", cfg_path.display());
     Ok(())
+}
+
+fn format_tone_label(tone: f64) -> String {
+    if tone <= -0.25 {
+        format!("thock ({tone:+.2})")
+    } else if tone >= 0.25 {
+        format!("clack ({tone:+.2})")
+    } else {
+        format!("neutral ({tone:+.2})")
+    }
+}
+
+fn format_config_status_lines(
+    cfg: &AppConfig,
+    pack_label: &str,
+    unit_status: &str,
+) -> Vec<String> {
+    let enabled_str = if cfg.is_enabled { "enabled" } else { "disabled" };
+    let volume_pct = (cfg.volume * 100.0).round() as u32;
+    let reverb_pct = (cfg.reverb_mix * 100.0).round() as u32;
+    vec![
+        format!("State: {enabled_str}"),
+        format!("Pack: {pack_label}"),
+        format!("Volume: {volume_pct}%"),
+        format!("Tone: {}", format_tone_label(cfg.tone_balance)),
+        format!("Velocity mode: {}", cfg.velocity_mode.display_name()),
+        format!("Reverb: {reverb_pct}%"),
+        format!("Systemd unit: {unit_status}"),
+    ]
 }
 
 fn main() -> ExitCode {
@@ -535,6 +584,11 @@ fn main() -> ExitCode {
 
     if opts.doctor {
         run_doctor(&cfg);
+        return ExitCode::SUCCESS;
+    }
+
+    if opts.show_status {
+        run_status(&cfg);
         return ExitCode::SUCCESS;
     }
 
@@ -604,9 +658,63 @@ fn run_test(_cfg: &AppConfig) -> ExitCode {
 }
 
 #[cfg(target_os = "linux")]
+fn run_status(cfg: &AppConfig) {
+    let packs = pack_lookup::load_all_packs();
+    let pack_label = match packs.iter().find(|p| p.id == cfg.selected_pack_id) {
+        Some(pack) => format!("{} ({})", pack.name, pack.id),
+        None => format!("{} (not found)", cfg.selected_pack_id),
+    };
+    let unit = service::unit_status();
+    println!("klickr {VERSION} status");
+    for line in format_config_status_lines(cfg, &pack_label, &unit) {
+        println!("{line}");
+    }
+    match audio::check_output_device() {
+        Ok((name, rate, ch, fmt)) => {
+            println!("Audio output: {name} ({rate} Hz, {ch} ch, {fmt})");
+        }
+        Err(err) => println!("Audio output: unavailable ({err})"),
+    }
+    let (has_alsa, has_wpctl, mic_active) = mic_monitor::availability_summary();
+    println!(
+        "Mic auto-mute: {} (capturing={}, alsa={}, wpctl={})",
+        if cfg.auto_mute_on_mic { "on" } else { "off" },
+        if mic_active { "yes" } else { "no" },
+        if has_alsa { "yes" } else { "no" },
+        if has_wpctl { "yes" } else { "no" },
+    );
+    println!("Config: {}", config_file_path().display());
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_status(cfg: &AppConfig) {
+    let packs = pack_lookup::load_all_packs();
+    let pack_label = match packs.iter().find(|p| p.id == cfg.selected_pack_id) {
+        Some(pack) => format!("{} ({})", pack.name, pack.id),
+        None => format!("{} (not found)", cfg.selected_pack_id),
+    };
+    let unit = service::unit_status();
+    println!("klickr {VERSION} status (non-Linux host)");
+    for line in format_config_status_lines(cfg, &pack_label, &unit) {
+        println!("{line}");
+    }
+    println!("Audio/Mic: available on Linux only");
+    println!("Config: {}", config_file_path().display());
+}
+
+#[cfg(target_os = "linux")]
 fn run_doctor(cfg: &AppConfig) {
     println!("klickr {VERSION} doctor");
     println!("Config: {}", config_file_path().display());
+    println!(
+        "Enabled: {}",
+        if cfg.is_enabled {
+            "yes"
+        } else {
+            "no (disabled)"
+        }
+    );
+    println!("Systemd unit: {}", service::unit_status());
 
     match pack_lookup::find_built_in_packs_dir() {
         Some(dir) => println!("Built-in packs dir: {} (ok)", dir.display()),
@@ -657,6 +765,15 @@ fn run_doctor(cfg: &AppConfig) {
 fn run_doctor(cfg: &AppConfig) {
     println!("klickr {VERSION} doctor (non-Linux host)");
     println!("Config: {}", config_file_path().display());
+    println!(
+        "Enabled: {}",
+        if cfg.is_enabled {
+            "yes"
+        } else {
+            "no (disabled)"
+        }
+    );
+    println!("Systemd unit: {}", service::unit_status());
     match pack_lookup::find_built_in_packs_dir() {
         Some(dir) => println!("Built-in packs dir: {} (ok)", dir.display()),
         None => println!("Built-in packs dir: NOT FOUND"),
@@ -836,5 +953,75 @@ mod tests {
         assert!((merged.reverb_mix - 0.15).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_status_enable_and_disable_flags() {
+        let status_opts = parse_args(&s(&["--status"])).expect("parse --status");
+        assert!(status_opts.show_status);
+        assert!(status_opts.has_standalone_command());
+        assert!(status_opts.updates.is_empty());
+
+        let enable_opts = parse_args(&s(&["--enable"])).expect("parse --enable");
+        assert_eq!(enable_opts.updates.is_enabled, Some(true));
+        assert!(!enable_opts.has_standalone_command());
+        assert!(!enable_opts.updates.is_empty());
+
+        let disable_opts = parse_args(&s(&["--disable"])).expect("parse --disable");
+        assert_eq!(disable_opts.updates.is_enabled, Some(false));
+        assert!(!disable_opts.has_standalone_command());
+        assert!(!disable_opts.updates.is_empty());
+    }
+
+    #[test]
+    fn enable_and_disable_persist_atomically_without_clobbering_other_fields() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("klickr_linux_toggle_{nanos}"));
+        let cfg_path = dir.join("config.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.selected_pack_id = "topre".to_string();
+        cfg.volume = 0.65;
+        cfg.reverb_mix = 0.12;
+        cfg.save_to_path(&cfg_path).expect("save initial config");
+
+        let disable_opts = parse_args(&s(&["--disable"])).expect("parse --disable");
+        apply_config_updates_to_path(&disable_opts, &mut cfg, &cfg_path).expect("apply --disable");
+        let loaded_disabled = AppConfig::load_from_path(&cfg_path);
+        assert!(!loaded_disabled.is_enabled);
+        assert_eq!(loaded_disabled.selected_pack_id, "topre");
+        assert!((loaded_disabled.volume - 0.65).abs() < 1e-6);
+
+        let enable_opts = parse_args(&s(&["--enable"])).expect("parse --enable");
+        apply_config_updates_to_path(&enable_opts, &mut cfg, &cfg_path).expect("apply --enable");
+        let loaded_enabled = AppConfig::load_from_path(&cfg_path);
+        assert!(loaded_enabled.is_enabled);
+        assert_eq!(loaded_enabled.selected_pack_id, "topre");
+        assert!((loaded_enabled.reverb_mix - 0.12).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_config_status_lines_includes_all_fields() {
+        let mut cfg = AppConfig::default();
+        cfg.is_enabled = false;
+        cfg.volume = 0.75;
+        cfg.tone_balance = TONE_THOCK;
+        cfg.velocity_mode = VelocityMode::Fixed;
+        cfg.reverb_mix = 0.10;
+
+        let lines = format_config_status_lines(&cfg, "Holy Panda (holy-panda)", "enabled, active");
+        let joined = lines.join("\n");
+        assert!(joined.contains("State: disabled"));
+        assert!(joined.contains("Pack: Holy Panda (holy-panda)"));
+        assert!(joined.contains("Volume: 75%"));
+        assert!(joined.contains("Tone: thock (-0.60)"));
+        assert!(joined.contains("Velocity mode: Fixed Medium"));
+        assert!(joined.contains("Reverb: 10%"));
+        assert!(joined.contains("Systemd unit: enabled, active"));
     }
 }

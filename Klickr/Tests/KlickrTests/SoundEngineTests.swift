@@ -94,6 +94,8 @@ final class SoundEngineTests: XCTestCase {
         reloaded.playKeyRepeat = true
         reloaded.autoMuteOnMic = false
         reloaded.hotkeyEnabled = false
+        reloaded.hotkeyKeyCode = 40
+        reloaded.hotkeyModifiers = 2048 // optionKey
         reloaded.toggleExclusion(bundleId: "com.example.App")
 
         reloaded.resetAllDefaults()
@@ -112,6 +114,8 @@ final class SoundEngineTests: XCTestCase {
         XCTAssertFalse(reloaded.playKeyRepeat)
         XCTAssertTrue(reloaded.autoMuteOnMic)
         XCTAssertTrue(reloaded.hotkeyEnabled)
+        XCTAssertEqual(reloaded.hotkeyKeyCode, AppSettings.defaultHotkeyKeyCode)
+        XCTAssertEqual(reloaded.hotkeyModifiers, AppSettings.defaultHotkeyModifiers)
         XCTAssertTrue(reloaded.excludedBundleIds.isEmpty)
 
         // Stale Launch at Login errors clear on .enabled and .notRegistered

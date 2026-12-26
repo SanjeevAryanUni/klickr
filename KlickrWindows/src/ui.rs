@@ -419,31 +419,8 @@ impl KlickrApp {
     fn process_commands(&mut self, ctx: &egui::Context) {
         for cmd in self.state.drain_ui_commands() {
             match cmd {
-                UiCommand::TogglePopover => {
-                    let actually_visible = if self.hwnd != 0 {
-                        win_window::is_window_visible(self.hwnd)
-                    } else {
-                        self.visible
-                    };
-                    if actually_visible {
-                        self.hide_now(ctx);
-                    } else {
-                        self.show_now(ctx);
-                    }
-                }
                 UiCommand::ShowPopover => self.show_now(ctx),
                 UiCommand::HidePopover => self.hide_now(ctx),
-                UiCommand::ToggleMute => {
-                    let mut cfg = self.state.config_snapshot();
-                    cfg.is_enabled = !cfg.is_enabled;
-                    self.state.update_config(cfg);
-                }
-                UiCommand::SelectPack(pack_id) => {
-                    self.state.select_pack(&pack_id);
-                }
-                UiCommand::OpenConfig => {
-                    open_config_file();
-                }
                 UiCommand::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -2323,11 +2300,15 @@ impl eframe::App for KlickrApp {
                     });
             });
 
+        if let Some(on) = hotkey_changed {
+            cfg.hotkey_enabled = on;
+            dirty = true;
+        }
         if dirty {
             self.state.update_config(cfg);
         }
-        if let Some(on) = hotkey_changed {
-            self.state.set_hotkey_enabled(on);
+        if hotkey_changed.is_some() {
+            self.state.notify_hotkey_setting_changed();
         }
 
         if self.credits_open {
@@ -2833,4 +2814,93 @@ fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
         (a.g() as f32 * inv + b.g() as f32 * k).round() as u8,
         (a.b() as f32 * inv + b.b() as f32 * k).round() as u8,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use klickr::pack::ManifestSounds;
+
+    fn linearize_channel(c: u8) -> f64 {
+        let s = c as f64 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(c: Color32) -> f64 {
+        0.2126 * linearize_channel(c.r())
+            + 0.7152 * linearize_channel(c.g())
+            + 0.0722 * linearize_channel(c.b())
+    }
+
+    fn contrast_ratio(fg: Color32, bg: Color32) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn theme_obsidian_and_light_meet_wcag_aa_primary_text_contrast() {
+        for (name, theme) in [
+            ("obsidian", Theme::obsidian()),
+            ("light", Theme::light()),
+            ("high_contrast", Theme::high_contrast()),
+        ] {
+            for (surface, bg) in [
+                ("bg_base", theme.bg_base),
+                ("bg_card", theme.bg_card),
+                ("bg_elevated", theme.bg_elevated),
+                ("bg_input", theme.bg_input),
+            ] {
+                let ratio = contrast_ratio(theme.text_primary, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}.{surface} contrast ratio {ratio:.2} < 4.5"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vintage_filter_matches_skcm_blue_alps() {
+        let alps_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("Klickr")
+            .join("Sources")
+            .join("KlickrCore")
+            .join("Resources")
+            .join("SoundPacks")
+            .join("skcm-blue-alps");
+        let alps = SoundPack::load_from_dir(&alps_dir, false)
+            .expect("skcm-blue-alps built-in pack should load");
+
+        assert!(PackFilter::Vintage.matches(&alps));
+        assert!(PackFilter::Clicky.matches(&alps));
+        assert!(!PackFilter::Linear.matches(&alps));
+
+        let modern_clicky = SoundPack {
+            schema_version: Some(2),
+            id: "box-jade".to_string(),
+            name: "Kailh Box Jade".to_string(),
+            pack_type: "Clicky".to_string(),
+            description: "Crisp modern thick-clickbar switch.".to_string(),
+            author: "Tester".to_string(),
+            license: Some("MIT".to_string()),
+            source_url: None,
+            key_groups: vec!["alpha".to_string()],
+            sounds: ManifestSounds {
+                press: HashMap::new(),
+                release: None,
+            },
+            directory: PathBuf::new(),
+            is_custom: false,
+        };
+        assert!(PackFilter::Clicky.matches(&modern_clicky));
+        assert!(!PackFilter::Vintage.matches(&modern_clicky));
+    }
 }

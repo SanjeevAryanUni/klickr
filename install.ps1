@@ -6,7 +6,7 @@
     irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1 | iex
 
 .EXAMPLE
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Version v2.1.0
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Version v2.2.0
 
 .EXAMPLE
     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Uninstall

@@ -48,12 +48,8 @@ impl AppStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiCommand {
-    TogglePopover,
     ShowPopover,
     HidePopover,
-    ToggleMute,
-    SelectPack(String),
-    OpenConfig,
     Quit,
 }
 
@@ -67,6 +63,8 @@ pub struct AppState {
     mic_active: Arc<AtomicBool>,
     mic_app_name: RwLock<String>,
     fg_exe_name: RwLock<String>,
+    hook_paused: AtomicBool,
+    fg_excluded: AtomicBool,
     audio_device_name: RwLock<Option<String>>,
     audio_error: RwLock<Option<String>>,
     hook_error: RwLock<Option<String>>,
@@ -88,6 +86,7 @@ impl AppState {
         let mixer = Arc::new(Mixer::new());
         mixer.set_tone_balance(clean.tone_balance);
         mixer.set_reverb_mix(clean.reverb_mix);
+        let initial_paused = !clean.is_enabled;
         let initial_status = if clean.is_enabled {
             AppStatus::Active
         } else {
@@ -104,6 +103,8 @@ impl AppState {
             mic_active: Arc::new(AtomicBool::new(false)),
             mic_app_name: RwLock::new(String::new()),
             fg_exe_name: RwLock::new(String::new()),
+            hook_paused: AtomicBool::new(initial_paused),
+            fg_excluded: AtomicBool::new(false),
             audio_device_name: RwLock::new(None),
             audio_error: RwLock::new(None),
             hook_error: RwLock::new(None),
@@ -208,7 +209,7 @@ impl AppState {
     pub fn trigger_test_sound(self: &Arc<Self>) {
         let cfg = self.config_snapshot();
         let press_ts = self.uptime_seconds();
-        self.mixer.trigger_key(
+        self.mixer.trigger_key_with_time(
             KeyGroup::Alpha,
             KeyPhase::Press,
             VelocityTier::Hard,
@@ -216,12 +217,6 @@ impl AppState {
             1.0,
             &cfg,
             true,
-        );
-        self.mixer.record_telemetry(
-            KeyGroup::Alpha,
-            KeyPhase::Press,
-            VelocityTier::Hard,
-            1.0,
             press_ts,
         );
         self.request_repaint_if_visible();
@@ -231,7 +226,7 @@ impl AppState {
             std::thread::sleep(Duration::from_millis(90));
             let cfg = state.config_snapshot();
             let release_ts = state.uptime_seconds();
-            state.mixer.trigger_key(
+            state.mixer.trigger_key_with_time(
                 KeyGroup::Alpha,
                 KeyPhase::Release,
                 VelocityTier::Medium,
@@ -239,12 +234,6 @@ impl AppState {
                 0.85,
                 &cfg,
                 true,
-            );
-            state.mixer.record_telemetry(
-                KeyGroup::Alpha,
-                KeyPhase::Release,
-                VelocityTier::Medium,
-                0.85,
                 release_ts,
             );
             state.request_repaint_if_visible();
@@ -260,21 +249,6 @@ impl AppState {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
-    }
-
-    pub fn set_status(&self, next: AppStatus) {
-        if next == AppStatus::Active {
-            self.recompute_status();
-            return;
-        }
-        if next == AppStatus::MicActive && self.status_detail().trim().is_empty() {
-            if let Ok(app) = self.mic_app_name.read() {
-                if !app.is_empty() {
-                    self.set_status_detail(app.clone());
-                }
-            }
-        }
-        self.apply_status(next);
     }
 
     pub fn set_status_detail(&self, detail: String) {
@@ -430,6 +404,28 @@ impl AppState {
             .unwrap_or(false)
     }
 
+    /// Lock-free cached mute/mic-pause flag for the `WH_KEYBOARD_LL` fast path.
+    pub fn is_hook_paused(&self) -> bool {
+        self.hook_paused.load(Ordering::Acquire)
+    }
+
+    /// Lock-free cached foreground-exclusion flag for the `WH_KEYBOARD_LL` fast path.
+    pub fn is_fg_excluded_cached(&self) -> bool {
+        self.fg_excluded.load(Ordering::Acquire)
+    }
+
+    fn refresh_hook_cache_flags(&self) {
+        let (paused, excluded) = if let Ok(cfg) = self.config.read() {
+            let paused = !cfg.is_enabled || (cfg.auto_mute_on_mic && self.is_mic_active());
+            let excluded = self.is_foreground_excluded(&cfg);
+            (paused, excluded)
+        } else {
+            (false, false)
+        };
+        self.hook_paused.store(paused, Ordering::Release);
+        self.fg_excluded.store(excluded, Ordering::Release);
+    }
+
     pub fn is_autostart_enabled(&self) -> bool {
         autostart::is_enabled()
     }
@@ -438,10 +434,7 @@ impl AppState {
         autostart::set_enabled(on)
     }
 
-    pub fn set_hotkey_enabled(&self, on: bool) {
-        let mut cfg = self.config_snapshot();
-        cfg.hotkey_enabled = on;
-        self.update_config(cfg);
+    pub fn notify_hotkey_setting_changed(&self) {
         tray::notify_hotkey_setting_changed(self);
     }
 
@@ -516,11 +509,8 @@ impl AppState {
         self.tray_hwnd.load(Ordering::Acquire)
     }
 
-    pub fn request_popover_test_key(&self) {
-        hook::handle_synthetic_popover_key(vk::G);
-    }
-
     pub fn recompute_status(&self) {
+        self.refresh_hook_cache_flags();
         let (next_status, next_detail) = if let Some(err) = self.hook_error() {
             (AppStatus::Error, err)
         } else if let Some(err) = self.audio_error() {
@@ -617,19 +607,53 @@ mod tests {
         let path = temp_cfg_path("cmds");
         let state = AppState::new(AppConfig::default(), Vec::new(), path.clone());
         state.send_ui_command(UiCommand::ShowPopover);
-        state.send_ui_command(UiCommand::SelectPack("topre".to_string()));
         state.send_ui_command(UiCommand::HidePopover);
+        state.send_ui_command(UiCommand::Quit);
 
         let drained = state.drain_ui_commands();
         assert_eq!(
             drained,
             vec![
                 UiCommand::ShowPopover,
-                UiCommand::SelectPack("topre".to_string()),
                 UiCommand::HidePopover,
+                UiCommand::Quit,
             ]
         );
         assert!(state.drain_ui_commands().is_empty());
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn hook_cache_flags_track_mute_mic_and_excluded_app_state() {
+        let path = temp_cfg_path("hook_cache");
+        let cfg = AppConfig {
+            excluded_exes: vec!["discord.exe".to_string()],
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg.clone(), Vec::new(), path.clone());
+        assert!(!state.is_hook_paused());
+        assert!(!state.is_fg_excluded_cached());
+
+        state.set_fg_exe_name("Discord.exe".to_string());
+        assert!(state.is_fg_excluded_cached());
+        assert!(!state.is_hook_paused());
+
+        state.set_mic_state(true, Some("Zoom.exe".to_string()));
+        assert!(state.is_hook_paused());
+
+        state.set_mic_state(false, None);
+        assert!(!state.is_hook_paused());
+
+        let muted = AppConfig {
+            is_enabled: false,
+            ..cfg
+        };
+        state.update_config(muted);
+        assert!(state.is_hook_paused());
+        assert!(state.is_fg_excluded_cached());
 
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);

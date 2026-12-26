@@ -1,10 +1,22 @@
-//! Systemd user service generator and installer (`--install-service` / `--uninstall-service`).
+//! Systemd user service generator, installer, and status probe.
 
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
+#[cfg(target_os = "linux")]
+use std::thread;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 const UNIT_NAME: &str = "klickr.service";
+#[cfg(target_os = "linux")]
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const SYSTEM_USER_UNIT_PATH: &str = "/usr/lib/systemd/user/klickr.service";
 
 /// Resolves `$XDG_CONFIG_HOME/systemd/user/klickr.service` (or `~/.config/systemd/user/klickr.service`).
 pub fn service_file_path_from(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
@@ -26,11 +38,15 @@ pub fn service_file_path() -> Result<PathBuf, String> {
 }
 
 /// Renders the systemd user unit file, safely quoting and escaping `exe_path` for `ExecStart=`.
+///
+/// Standardizes on `WantedBy=default.target` instead of `graphical-session.target` so
+/// headless SSH/TTY sessions continue to work while `After=pipewire.service pipewire-pulse.service sound.target`
+/// orders startup after PipeWire/ALSA audio initialization.
 pub fn render_systemd_unit(exe_path: &Path) -> String {
     let escaped = escape_exec_start(&exe_path.to_string_lossy());
     format!(
         "[Unit]\n\
-Description=Klickr mechanical keyboard acoustics daemon\n\
+Description=Klickr — velocity-sensitive mechanical keyboard acoustics daemon\n\
 After=pipewire.service pipewire-pulse.service sound.target\n\
 \n\
 [Service]\n\
@@ -40,6 +56,7 @@ Restart=on-failure\n\
 RestartSec=2\n\
 \n\
 [Install]\n\
+# WantedBy=default.target keeps headless SSH/TTY working (unlike graphical-session.target)\n\
 WantedBy=default.target\n"
     )
 }
@@ -139,6 +156,108 @@ pub fn uninstall_service() -> Result<(), String> {
     Ok(())
 }
 
+/// Returns a concise systemd user unit status summary for `--status` and `--doctor`.
+pub fn unit_status() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let user_unit_exists = service_file_path().map(|p| p.is_file()).unwrap_or(false);
+        let system_unit_exists = Path::new(SYSTEM_USER_UNIT_PATH).is_file();
+        let unit_installed = user_unit_exists || system_unit_exists;
+
+        let enabled_out = query_systemctl(&["--user", "is-enabled", UNIT_NAME]);
+        let active_out = query_systemctl(&["--user", "is-active", UNIT_NAME]);
+        format_unit_status(
+            enabled_out.as_deref(),
+            active_out.as_deref(),
+            unit_installed,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "not applicable (non-Linux host)".to_string()
+    }
+}
+
+fn format_unit_status(
+    enabled_out: Option<&str>,
+    active_out: Option<&str>,
+    unit_installed: bool,
+) -> String {
+    let enabled = enabled_out.map(str::trim).filter(|s| !s.is_empty());
+    let active = active_out.map(str::trim).filter(|s| !s.is_empty());
+
+    match (enabled, active) {
+        (None, None) => {
+            if unit_installed {
+                "installed (systemctl unavailable)".to_string()
+            } else {
+                "not installed".to_string()
+            }
+        }
+        (Some("not-found"), _) => "not installed".to_string(),
+        (None, Some("inactive")) if !unit_installed => "not installed".to_string(),
+        _ => {
+            let e_label = enabled.unwrap_or(if unit_installed { "disabled" } else { "not installed" });
+            let a_label = active.unwrap_or("inactive");
+            if e_label == "not installed" && a_label == "inactive" {
+                "not installed".to_string()
+            } else {
+                format!("{e_label}, {a_label}")
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_systemctl(args: &[&str]) -> Option<String> {
+    let mut child = Command::new("systemctl")
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let reader_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + SYSTEMCTL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+
+    let bytes = reader_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let trimmed = String::from_utf8_lossy(&bytes).trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn run_systemctl(args: &[&str]) -> Result<(), String> {
     let output = Command::new("systemctl")
@@ -164,10 +283,32 @@ mod tests {
     #[test]
     fn renders_systemd_unit_with_escaping() {
         let unit = render_systemd_unit(Path::new("/opt/my apps/100%/klickr"));
+        assert!(unit.contains("Description=Klickr"));
         assert!(unit.contains("After=pipewire.service pipewire-pulse.service sound.target"));
         assert!(unit.contains("Restart=on-failure"));
         assert!(unit.contains("WantedBy=default.target"));
         assert!(unit.contains("ExecStart=\"/opt/my apps/100%%/klickr\""));
+    }
+
+    #[test]
+    fn formats_unit_status_across_states() {
+        assert_eq!(
+            format_unit_status(Some("enabled"), Some("active"), true),
+            "enabled, active"
+        );
+        assert_eq!(
+            format_unit_status(Some("disabled"), Some("inactive"), true),
+            "disabled, inactive"
+        );
+        assert_eq!(
+            format_unit_status(Some("not-found"), Some("inactive"), false),
+            "not installed"
+        );
+        assert_eq!(format_unit_status(None, None, false), "not installed");
+        assert_eq!(
+            format_unit_status(None, None, true),
+            "installed (systemctl unavailable)"
+        );
     }
 
     #[test]

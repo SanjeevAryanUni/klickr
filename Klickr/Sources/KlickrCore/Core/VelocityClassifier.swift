@@ -40,7 +40,8 @@ public final class VelocityClassifier: @unchecked Sendable {
         timestamp: TimeInterval,
         keyCode: UInt16,
         keyGroup: KeyGroup,
-        mode: VelocityMode
+        mode: VelocityMode,
+        isRepeat: Bool = false
     ) -> VelocityResult {
         classify(
             timestamp: timestamp,
@@ -48,7 +49,8 @@ public final class VelocityClassifier: @unchecked Sendable {
             keyGroup: keyGroup,
             mode: mode,
             settings: AppSettings.shared.snapshot(),
-            impactGOverride: nil
+            impactGOverride: nil,
+            isRepeat: isRepeat
         )
     }
 
@@ -59,10 +61,9 @@ public final class VelocityClassifier: @unchecked Sendable {
         keyGroup: KeyGroup,
         mode: VelocityMode,
         settings: SettingsSnapshot,
-        impactGOverride: Double? = nil
+        impactGOverride: Double? = nil,
+        isRepeat: Bool = false
     ) -> VelocityResult {
-        let intervalForCadence = recordKeystrokeAndComputeEWMA(timestamp: timestamp)
-
         switch mode {
         case .fixed:
             return VelocityResult(
@@ -73,6 +74,11 @@ public final class VelocityClassifier: @unchecked Sendable {
             )
 
         case .accelerometer:
+            let intervalForCadence = recordKeystrokeAndComputeEWMA(
+                timestamp: timestamp,
+                keyGroup: keyGroup,
+                isRepeat: isRepeat
+            )
             if let overrideG = impactGOverride {
                 let sanitized = max(0.0, overrideG.isFinite ? overrideG : 0.0)
                 return classifyFromImpact(impactG: sanitized, settings: settings)
@@ -91,12 +97,24 @@ public final class VelocityClassifier: @unchecked Sendable {
             )
 
         case .cadence:
+            let intervalForCadence = recordKeystrokeAndComputeEWMA(
+                timestamp: timestamp,
+                keyGroup: keyGroup,
+                isRepeat: isRepeat
+            )
             return estimateFromCadence(
                 ewmaInterval: intervalForCadence,
                 keyGroup: keyGroup,
                 sensitivity: settings.sensitivity
             )
         }
+    }
+
+    /// Current EWMA inter-keystroke interval in seconds (exposed for testing).
+    public var currentEWMAInterval: TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        return ewmaInterval
     }
 
     private func classifyFromImpact(impactG: Double, settings: SettingsSnapshot) -> VelocityResult {
@@ -141,9 +159,18 @@ public final class VelocityClassifier: @unchecked Sendable {
         )
     }
 
-    private func recordKeystrokeAndComputeEWMA(timestamp: TimeInterval) -> TimeInterval {
+    private func recordKeystrokeAndComputeEWMA(
+        timestamp: TimeInterval,
+        keyGroup: KeyGroup,
+        isRepeat: Bool
+    ) -> TimeInterval {
         lock.lock()
         defer { lock.unlock() }
+
+        // Exclude modifier keys and held-key repeats from polluting typing cadence EWMA.
+        guard keyGroup != .modifier && !isRepeat else {
+            return ewmaInterval
+        }
 
         guard let previous = lastKeystrokeTime else {
             lastKeystrokeTime = timestamp

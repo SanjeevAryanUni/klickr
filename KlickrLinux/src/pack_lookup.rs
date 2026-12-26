@@ -60,21 +60,23 @@ pub fn built_in_pack_candidates(
                 .join("SoundPacks"),
         );
     }
-    candidates.push(
-        PathBuf::from("..")
-            .join("Klickr")
-            .join("Sources")
-            .join("KlickrCore")
-            .join("Resources")
-            .join("SoundPacks"),
-    );
-    candidates.push(
-        PathBuf::from("Klickr")
-            .join("Sources")
-            .join("KlickrCore")
-            .join("Resources")
-            .join("SoundPacks"),
-    );
+    if cfg!(debug_assertions) {
+        candidates.push(
+            PathBuf::from("..")
+                .join("Klickr")
+                .join("Sources")
+                .join("KlickrCore")
+                .join("Resources")
+                .join("SoundPacks"),
+        );
+        candidates.push(
+            PathBuf::from("Klickr")
+                .join("Sources")
+                .join("KlickrCore")
+                .join("Resources")
+                .join("SoundPacks"),
+        );
+    }
 
     candidates
 }
@@ -192,6 +194,24 @@ mod tests {
             list_none[1],
             PathBuf::from("/home/tester/.local/share/klickr/SoundPacks")
         );
+    }
+
+    #[test]
+    fn cwd_dev_paths_follow_debug_assertions() {
+        let list = built_in_pack_candidates(None, None, Some("/home/tester"));
+        let rel_parent = PathBuf::from("..")
+            .join("Klickr")
+            .join("Sources")
+            .join("KlickrCore")
+            .join("Resources")
+            .join("SoundPacks");
+        let rel_root = PathBuf::from("Klickr")
+            .join("Sources")
+            .join("KlickrCore")
+            .join("Resources")
+            .join("SoundPacks");
+        assert_eq!(list.contains(&rel_parent), cfg!(debug_assertions));
+        assert_eq!(list.contains(&rel_root), cfg!(debug_assertions));
     }
 
     #[test]

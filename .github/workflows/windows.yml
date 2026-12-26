@@ -24,6 +24,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Validate install.ps1 syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          $scriptPath = (Resolve-Path "install.ps1").Path
+          [void][System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          Write-Host "install.ps1 AST parsed cleanly (0 syntax errors)."
+
       - name: Setup Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
@@ -33,9 +46,13 @@ jobs:
           workspaces: KlickrWindows
 
       - name: Run unit tests
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path KlickrWindows/Cargo.toml
 
       - name: Build release binary
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo build --release --manifest-path KlickrWindows/Cargo.toml
 
       - name: Package Klickr-Windows-x64.zip

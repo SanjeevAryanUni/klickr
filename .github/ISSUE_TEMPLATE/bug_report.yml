@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a bug in Klickr on macOS, Windows, or Linux
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows 10/11 (x64)
+        - Linux (x86_64)
+        - Linux (aarch64)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Klickr Version
+      placeholder: "e.g., v2.2.0"
+    validations:
+      required: true
+  - type: input
+    id: os_version
+    attributes:
+      label: OS & Desktop / Audio Environment
+      placeholder: "e.g., macOS 15.3 / Fedora 41 GNOME Wayland + PipeWire / Windows 11 24H2"
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly, including any error badge or `klickr --doctor` output.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Klickr...
+        2. Select sound pack...
+        3. Observe...

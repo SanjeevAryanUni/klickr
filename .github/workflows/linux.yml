@@ -7,6 +7,7 @@ on:
       - "KlickrLinux/**"
       - "KlickrWindows/src/*.rs"
       - "KlickrWindows/Cargo.toml"
+      - "KlickrWindows/build.rs"
       - "Klickr/Sources/KlickrCore/Resources/SoundPacks/**"
       - "packaging/**"
       - "install.sh"
@@ -17,6 +18,7 @@ on:
       - "KlickrLinux/**"
       - "KlickrWindows/src/*.rs"
       - "KlickrWindows/Cargo.toml"
+      - "KlickrWindows/build.rs"
       - "Klickr/Sources/KlickrCore/Resources/SoundPacks/**"
       - "packaging/**"
       - "install.sh"
@@ -46,8 +48,16 @@ jobs:
       - name: Validate shell scripts
         run: bash -n install.sh packaging/build_rpm.sh
 
+      - name: Lint shell scripts (non-blocking)
+        continue-on-error: true
+        run: shellcheck -S warning install.sh packaging/build_rpm.sh
+
       - name: Run unit tests
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path KlickrLinux/Cargo.toml
 
       - name: Build release binary
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo build --release --manifest-path KlickrLinux/Cargo.toml

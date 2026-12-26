@@ -5,11 +5,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
@@ -19,9 +17,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use klickr::config::AppConfig;
-use klickr::keygroup::{KeyEventDecision, KeyGroup, KeyPhase, KeyStateTracker};
+use klickr::keygroup::{KeyEventDecision, KeyPhase, KeyStateTracker};
 use klickr::velocity::{VelocityClassifier, VelocityResult, VelocityTier};
 
+use crate::apps::query_process_basename;
 use crate::state::{AppState, AppStatus};
 
 static HOOK_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
@@ -71,6 +70,7 @@ impl KeyboardHook {
         let fg_handle = thread::Builder::new()
             .name("klickr-fg-watcher".to_string())
             .spawn(move || unsafe {
+                // SAFETY: Runs WinEvent hook message pump strictly on this dedicated thread and unhooks before exit.
                 let tid = GetCurrentThreadId();
                 fg_tid_clone.store(tid, Ordering::Release);
 
@@ -111,6 +111,7 @@ impl KeyboardHook {
         let hook_handle = thread::Builder::new()
             .name("klickr-keyboard-hook".to_string())
             .spawn(move || unsafe {
+                // SAFETY: Installs listen-only `WH_KEYBOARD_LL` on this thread's message loop and unhooks before exit.
                 let tid = GetCurrentThreadId();
                 hook_tid_clone.store(tid, Ordering::Release);
 
@@ -191,57 +192,9 @@ pub fn reset_tracker() {
     }
 }
 
-/// Triggers an isolated synthetic press event for in-popover keyboard testing without `NSBeep`.
-pub fn handle_synthetic_popover_key(vk_code: u16) {
-    let Some(state) = HOOK_STATE.get() else {
-        return;
-    };
-    let cfg = state.config_snapshot();
-    if !cfg.is_enabled {
-        return;
-    }
-
-    let group = KeyGroup::from_vk(vk_code);
-    let now_sec = state.uptime_seconds();
-    let vel = if let Some(lock) = TRACKER_STATE.get() {
-        if let Ok(mut guard) = lock.lock() {
-            guard
-                .classifier
-                .classify(now_sec, group, cfg.velocity_mode, cfg.sensitivity)
-        } else {
-            VelocityResult {
-                tier: VelocityTier::Medium,
-                volume_multiplier: 0.72,
-            }
-        }
-    } else {
-        VelocityResult {
-            tier: VelocityTier::Medium,
-            volume_multiplier: 0.72,
-        }
-    };
-
-    state.mixer.trigger_key(
-        group,
-        KeyPhase::Press,
-        vel.tier,
-        vk_code,
-        vel.volume_multiplier,
-        &cfg,
-        false,
-    );
-    state.mixer.record_telemetry(
-        group,
-        KeyPhase::Press,
-        vel.tier,
-        vel.volume_multiplier,
-        now_sec,
-    );
-    state.request_repaint_if_visible();
-}
-
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
+        // SAFETY: Windows guarantees `lparam` points to a valid `KBDLLHOOKSTRUCT` when `code >= 0`.
         let info = &*(lparam as *const KBDLLHOOKSTRUCT);
         // Ignore software-injected events to prevent auto-type password exposure and feedback loops.
         if (info.flags & LLKHF_INJECTED) == 0 {
@@ -275,18 +228,15 @@ fn handle_key_event(vk_code: u16, is_down: bool) {
         return;
     };
 
+    // Fast path: check cached AtomicBools first so muted/mic-paused/excluded keystrokes
+    // perform zero AppConfig/Vec<String> clones and zero RwLock reads.
+    if state.is_hook_paused() || state.is_fg_excluded_cached() {
+        reset_tracker();
+        return;
+    }
+
     let cfg = state.config_snapshot();
     if !cfg.is_enabled {
-        reset_tracker();
-        return;
-    }
-
-    if cfg.auto_mute_on_mic && state.is_mic_active() {
-        reset_tracker();
-        return;
-    }
-
-    if state.is_foreground_excluded(&cfg) {
         reset_tracker();
         return;
     }
@@ -311,7 +261,7 @@ fn handle_key_event(vk_code: u16, is_down: bool) {
         return;
     };
 
-    state.mixer.trigger_key(
+    state.mixer.trigger_key_with_time(
         decision.group,
         decision.phase,
         vel.tier,
@@ -319,12 +269,6 @@ fn handle_key_event(vk_code: u16, is_down: bool) {
         vel.volume_multiplier,
         &cfg,
         false,
-    );
-    state.mixer.record_telemetry(
-        decision.group,
-        decision.phase,
-        vel.tier,
-        vel.volume_multiplier,
         now_sec,
     );
     state.request_repaint_if_visible();
@@ -377,6 +321,25 @@ fn classify_key_decision(
     }
 }
 
+fn is_lock_screen_exe(exe_name: &str) -> bool {
+    exe_name.trim().eq_ignore_ascii_case("lockapp.exe")
+}
+
+fn handle_foreground_exe_update(
+    exe_name: &str,
+    tracker_lock: Option<&Mutex<HookTrackerState>>,
+) -> bool {
+    if is_lock_screen_exe(exe_name) {
+        if let Some(lock) = tracker_lock {
+            if let Ok(mut guard) = lock.lock() {
+                guard.reset();
+            }
+        }
+        return true;
+    }
+    false
+}
+
 fn update_foreground_exe_from_hwnd(hwnd: HWND) {
     let Some(state) = HOOK_STATE.get() else {
         return;
@@ -387,6 +350,7 @@ fn update_foreground_exe_from_hwnd(hwnd: HWND) {
     }
 
     let mut pid: u32 = 0;
+    // SAFETY: `hwnd` is non-null and `pid` is a valid stack out-pointer.
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
@@ -396,32 +360,9 @@ fn update_foreground_exe_from_hwnd(hwnd: HWND) {
     }
 
     let exe_name = query_process_basename(pid).unwrap_or_default();
+    // Clear held keys on Win+L lock screen transition so unlock never fires stale releases.
+    handle_foreground_exe_update(&exe_name, TRACKER_STATE.get());
     state.set_fg_exe_name(exe_name);
-}
-
-fn query_process_basename(pid: u32) -> Option<String> {
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return None;
-    }
-
-    let mut buf = vec![0u16; 1024];
-    let mut len = buf.len() as u32;
-    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
-    unsafe {
-        CloseHandle(handle);
-    }
-    if ok == 0 || len == 0 {
-        return None;
-    }
-
-    let full = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
-    let base = full.rsplit(['\\', '/']).next().unwrap_or(&full).trim();
-    if base.is_empty() {
-        None
-    } else {
-        Some(base.to_string())
-    }
 }
 
 #[cfg(test)]
@@ -475,5 +416,39 @@ mod tests {
         assert!(tracker_state.active_velocities.contains_key(&vk::D));
         assert!(classify_key_decision(&mut tracker_state, vk::D, false, 2.08, &cfg).is_none());
         assert!(!tracker_state.active_velocities.contains_key(&vk::D));
+    }
+
+    #[test]
+    fn lockapp_foreground_transition_resets_held_keys_for_clean_unlock() {
+        assert!(is_lock_screen_exe("lockapp.exe"));
+        assert!(is_lock_screen_exe("LockApp.exe"));
+        assert!(is_lock_screen_exe("  LOCKAPP.EXE  "));
+        assert!(!is_lock_screen_exe("notepad.exe"));
+        assert!(!is_lock_screen_exe(""));
+
+        let cfg = AppConfig::default();
+        let lock = Mutex::new(HookTrackerState::new());
+        {
+            let mut guard = lock.lock().unwrap();
+            assert!(classify_key_decision(&mut guard, vk::LWIN, true, 1.0, &cfg).is_some());
+            assert!(classify_key_decision(&mut guard, vk::L, true, 1.02, &cfg).is_some());
+            assert!(guard.tracker.is_pressed(vk::LWIN));
+            assert!(guard.tracker.is_pressed(vk::L));
+            assert_eq!(guard.active_velocities.len(), 2);
+        }
+
+        // Switching to a normal app must NOT reset held keys.
+        assert!(!handle_foreground_exe_update("notepad.exe", Some(&lock)));
+        assert!(lock.lock().unwrap().tracker.is_pressed(vk::LWIN));
+
+        // Transitioning to LockApp.exe (Win+L) resets held keys & active velocities.
+        assert!(handle_foreground_exe_update("LockApp.exe", Some(&lock)));
+        {
+            let mut guard = lock.lock().unwrap();
+            assert!(!guard.tracker.is_pressed(vk::LWIN));
+            assert!(!guard.tracker.is_pressed(vk::L));
+            assert!(guard.active_velocities.is_empty());
+            assert!(classify_key_decision(&mut guard, vk::L, false, 2.0, &cfg).is_none());
+        }
     }
 }

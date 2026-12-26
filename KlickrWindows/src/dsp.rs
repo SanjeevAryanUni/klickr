@@ -753,6 +753,7 @@ impl Mixer {
     }
 
     /// Triggers a keystroke sound on one of the 16 typing voices.
+    /// Signature kept unchanged for `KlickrLinux` compatibility.
     pub fn trigger_key(
         &self,
         group: KeyGroup,
@@ -762,6 +763,31 @@ impl Mixer {
         volume_multiplier: f64,
         config: &AppConfig,
         bypass_enabled: bool,
+    ) {
+        self.trigger_key_with_time(
+            group,
+            phase,
+            tier,
+            vk_code,
+            volume_multiplier,
+            config,
+            bypass_enabled,
+            0.0,
+        );
+    }
+
+    /// Triggers a keystroke sound and records telemetry with `timestamp_sec` under a single lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger_key_with_time(
+        &self,
+        group: KeyGroup,
+        phase: KeyPhase,
+        tier: VelocityTier,
+        vk_code: u16,
+        volume_multiplier: f64,
+        config: &AppConfig,
+        bypass_enabled: bool,
+        timestamp_sec: f64,
     ) {
         if !bypass_enabled {
             if !config.is_enabled {
@@ -812,7 +838,7 @@ impl Mixer {
         guard.seq = guard.seq.wrapping_add(1);
         let seq = guard.seq;
         guard.voices[voice_idx].start(buf, rate, pan, gain, seq);
-        guard.record_telemetry_locked(group, phase, tier, volume_multiplier, 0.0);
+        guard.record_telemetry_locked(group, phase, tier, volume_multiplier, timestamp_sec);
     }
 
     /// Plays a buffer on the isolated preview slot without disturbing the active pack or typing voices.
@@ -1293,5 +1319,36 @@ mod tests {
         assert_eq!(pcm.sample_rate, 44_100);
         assert!(pcm.frame_count() > 100);
         assert!(pcm.frames.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    }
+
+    #[test]
+    fn trigger_key_with_time_stores_exact_timestamp_in_one_call() {
+        let mixer = Mixer::new();
+        mixer.set_pack(make_single_pack("ts", make_dc_buffer(48_000, 64, 0.4)));
+        let cfg = AppConfig {
+            volume: 0.9,
+            pitch_variation: false,
+            ..AppConfig::default()
+        };
+
+        mixer.trigger_key_with_time(
+            KeyGroup::Space,
+            KeyPhase::Press,
+            VelocityTier::Hard,
+            vk::SPACE,
+            0.94,
+            &cfg,
+            false,
+            123.456,
+        );
+
+        let snap = mixer.telemetry().expect("telemetry recorded in single call");
+        assert_eq!(snap.seq, 1);
+        assert_eq!(snap.group, KeyGroup::Space);
+        assert_eq!(snap.phase, KeyPhase::Press);
+        assert_eq!(snap.tier, VelocityTier::Hard);
+        assert_eq!(snap.active_voices, 1);
+        assert!((snap.velocity_multiplier - 0.94).abs() < 1e-6);
+        assert!((snap.timestamp_sec - 123.456).abs() < 1e-9);
     }
 }

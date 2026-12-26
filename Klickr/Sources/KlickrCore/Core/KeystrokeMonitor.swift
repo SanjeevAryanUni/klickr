@@ -203,6 +203,7 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
     private let lifecycleLock = NSLock()
     private var isStarted = false
     private var tapGeneration: UInt64 = 0
+    private var desiredTapEnabled = true
     private var tapThread: Thread?
     private var tapRunLoop: CFRunLoop?
     private var eventTap: CFMachPort?
@@ -277,12 +278,48 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         }
     }
 
+    public static func shouldTapBeEnabled(for status: MonitorStatus) -> Bool {
+        switch status {
+        case .disabled, .pausedMicActive, .pausedExcludedApp:
+            return false
+        case .active, .pausedSecureInput, .permissionRequired, .error:
+            return true
+        }
+    }
+
+    /// Converts a `CGEventGetTimestamp` nanosecond value onto `ProcessInfo.processInfo.systemUptime`
+    /// when on the same monotonic uptime clock base, falling back cleanly if synthetic or skewed.
+    public static func resolveEventTimestamp(cgTimestampNs: UInt64, fallbackNow: TimeInterval) -> TimeInterval {
+        guard cgTimestampNs > 0 else { return fallbackNow }
+        let seconds = Double(cgTimestampNs) / 1_000_000_000.0
+        return resolveEventTimestamp(seconds: seconds, fallbackNow: fallbackNow)
+    }
+
+    public static func resolveEventTimestamp(seconds: TimeInterval, fallbackNow: TimeInterval) -> TimeInterval {
+        guard seconds.isFinite, seconds > 0 else { return fallbackNow }
+        let lag = fallbackNow - seconds
+        if lag >= -0.05 && lag <= 1.0 {
+            return seconds
+        }
+        return fallbackNow
+    }
+
     public static func isExcludedApp(bundleId: String?, excludedBundleIds: [String]) -> Bool {
         guard let bundleId = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines),
               !bundleId.isEmpty else {
             return false
         }
         return excludedBundleIds.contains(bundleId)
+    }
+
+    private final class TapCallbackContext {
+        unowned let monitor: KeystrokeMonitor
+        let generation: UInt64
+
+        init(monitor: KeystrokeMonitor, generation: UInt64) {
+            self.monitor = monitor
+            self.generation = generation
+        }
     }
 
     public func start() {
@@ -311,6 +348,7 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         }
         isStarted = false
         tapGeneration &+= 1
+        desiredTapEnabled = false
         let wsObs = workspaceObserver
         let wkObs = wakeObserver
         let activeObs = appActiveObserver
@@ -381,7 +419,6 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
             attemptStartEventTapThread()
         } else if hasTap {
             stopPermissionRetryTimer()
-            ensureEventTapEnabled()
         }
 
         refreshEffectiveStatus(accessibilityOverride: ax, inputMonitoringOverride: im)
@@ -444,8 +481,26 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
             stopSecureInputPollTimer()
         }
 
+        let shouldEnableTap = Self.shouldTapBeEnabled(for: nextStatus)
+        syncEventTapEnabledState(shouldEnable: shouldEnableTap)
+
         let listening = settings.isEnabled && (hasTap || hasFallback)
         publishState(status: nextStatus, isListening: listening, ax: ax, im: im)
+    }
+
+    private func syncEventTapEnabledState(shouldEnable: Bool) {
+        lifecycleLock.lock()
+        desiredTapEnabled = shouldEnable
+        let tap = isStarted ? eventTap : nil
+        lifecycleLock.unlock()
+
+        guard let tap else { return }
+        let currentlyEnabled = CGEvent.tapIsEnabled(tap: tap)
+        if shouldEnable && !currentlyEnabled {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        } else if !shouldEnable && currentlyEnabled {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
     }
 
     private func registerObservers() {
@@ -634,110 +689,115 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
                 | (CGEventMask(1) << CGEventType.keyUp.rawValue)
                 | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
 
-            let userInfo = Unmanaged.passUnretained(self).toOpaque()
+            let callbackContext = TapCallbackContext(monitor: self, generation: generation)
+            withExtendedLifetime(callbackContext) {
+                let userInfo = Unmanaged.passUnretained(callbackContext).toOpaque()
 
-            guard let tap = CGEvent.tapCreate(
-                tap: .cgSessionEventTap,
-                place: .headInsertEventTap,
-                options: .listenOnly,
-                eventsOfInterest: mask,
-                callback: { _, type, event, refcon -> Unmanaged<CGEvent>? in
-                    guard let refcon = refcon else {
+                guard let tap = CGEvent.tapCreate(
+                    tap: .cgSessionEventTap,
+                    place: .headInsertEventTap,
+                    options: .listenOnly,
+                    eventsOfInterest: mask,
+                    callback: { _, type, event, refcon -> Unmanaged<CGEvent>? in
+                        guard let refcon = refcon else {
+                            return Unmanaged.passUnretained(event)
+                        }
+                        let ctx = Unmanaged<TapCallbackContext>.fromOpaque(refcon).takeUnretainedValue()
+                        ctx.monitor.handleCGEvent(type: type, event: event, generation: ctx.generation)
                         return Unmanaged.passUnretained(event)
+                    },
+                    userInfo: userInfo
+                ) else {
+                    lifecycleLock.lock()
+                    let isCurrent = isStarted && tapGeneration == generation
+                    if isCurrent {
+                        tapThread = nil
                     }
-                    let monitor = Unmanaged<KeystrokeMonitor>.fromOpaque(refcon).takeUnretainedValue()
-                    monitor.handleCGEvent(type: type, event: event)
-                    return Unmanaged.passUnretained(event)
-                },
-                userInfo: userInfo
-            ) else {
+                    lifecycleLock.unlock()
+
+                    if isCurrent {
+                        installNSEventFallbacksIfNeeded()
+                        startPermissionRetryTimer()
+                        refreshEffectiveStatus()
+                    }
+                    return
+                }
+
+                let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+                guard let runLoop = CFRunLoopGetCurrent() else {
+                    CGEvent.tapEnable(tap: tap, enable: false)
+                    CFMachPortInvalidate(tap)
+                    lifecycleLock.lock()
+                    let isCurrent = isStarted && tapGeneration == generation
+                    if isCurrent {
+                        tapThread = nil
+                    }
+                    lifecycleLock.unlock()
+                    if isCurrent {
+                        stateLock.lock()
+                        tapErrorMessage = "Failed to initialize event tap run loop"
+                        stateLock.unlock()
+                        installNSEventFallbacksIfNeeded()
+                        refreshEffectiveStatus()
+                    }
+                    return
+                }
+
                 lifecycleLock.lock()
-                let isCurrent = isStarted && tapGeneration == generation
-                if isCurrent {
+                guard isStarted && tapGeneration == generation else {
+                    lifecycleLock.unlock()
+                    CGEvent.tapEnable(tap: tap, enable: false)
+                    CFMachPortInvalidate(tap)
+                    return
+                }
+                eventTap = tap
+                runLoopSource = source
+                tapRunLoop = runLoop
+                lifecycleLock.unlock()
+
+                stateLock.lock()
+                tapErrorMessage = nil
+                stateLock.unlock()
+
+                // Tear down any temporary NSEvent fallback as soon as the authoritative CGEventTap attaches.
+                DispatchQueue.main.async { [weak self] in
+                    self?.removeNSEventFallbacksOnMain()
+                }
+                stopPermissionRetryTimer()
+
+                if let source = source {
+                    CFRunLoopAddSource(runLoop, source, .commonModes)
+                }
+                refreshEffectiveStatus()
+
+                CFRunLoopRun()
+
+                // Always tear down this thread's own tap/source; only clear shared refs if still current.
+                CGEvent.tapEnable(tap: tap, enable: false)
+                if let source = source {
+                    CFRunLoopRemoveSource(runLoop, source, .commonModes)
+                }
+                CFMachPortInvalidate(tap)
+                lifecycleLock.lock()
+                if tapGeneration == generation {
+                    eventTap = nil
+                    runLoopSource = nil
+                    tapRunLoop = nil
                     tapThread = nil
                 }
                 lifecycleLock.unlock()
-
-                if isCurrent {
-                    installNSEventFallbacksIfNeeded()
-                    startPermissionRetryTimer()
-                    refreshEffectiveStatus()
-                }
-                return
             }
-
-            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-            guard let runLoop = CFRunLoopGetCurrent() else {
-                CGEvent.tapEnable(tap: tap, enable: false)
-                lifecycleLock.lock()
-                let isCurrent = isStarted && tapGeneration == generation
-                if isCurrent {
-                    tapThread = nil
-                }
-                lifecycleLock.unlock()
-                if isCurrent {
-                    stateLock.lock()
-                    tapErrorMessage = "Failed to initialize event tap run loop"
-                    stateLock.unlock()
-                    installNSEventFallbacksIfNeeded()
-                    refreshEffectiveStatus()
-                }
-                return
-            }
-
-            lifecycleLock.lock()
-            guard isStarted && tapGeneration == generation else {
-                lifecycleLock.unlock()
-                CGEvent.tapEnable(tap: tap, enable: false)
-                return
-            }
-            eventTap = tap
-            runLoopSource = source
-            tapRunLoop = runLoop
-            lifecycleLock.unlock()
-
-            stateLock.lock()
-            tapErrorMessage = nil
-            stateLock.unlock()
-
-            // Tear down any temporary NSEvent fallback as soon as the authoritative CGEventTap attaches.
-            DispatchQueue.main.async { [weak self] in
-                self?.removeNSEventFallbacksOnMain()
-            }
-            stopPermissionRetryTimer()
-
-            if let source = source {
-                CFRunLoopAddSource(runLoop, source, .commonModes)
-            }
-            CGEvent.tapEnable(tap: tap, enable: true)
-            refreshEffectiveStatus()
-
-            CFRunLoopRun()
-
-            // Always tear down this thread's own tap/source; only clear shared refs if still current.
-            CGEvent.tapEnable(tap: tap, enable: false)
-            if let source = source {
-                CFRunLoopRemoveSource(runLoop, source, .commonModes)
-            }
-            lifecycleLock.lock()
-            if tapGeneration == generation {
-                eventTap = nil
-                runLoopSource = nil
-                tapRunLoop = nil
-                tapThread = nil
-            }
-            lifecycleLock.unlock()
         }
     }
 
     private func ensureEventTapEnabled() {
         lifecycleLock.lock()
+        let shouldEnable = isStarted && desiredTapEnabled
         let tap = eventTap
         lifecycleLock.unlock()
 
-        if let tap = tap, !CGEvent.tapIsEnabled(tap: tap) {
-            CGEvent.tapEnable(tap: tap, enable: true)
-        }
+        guard shouldEnable, let tap = tap, !CGEvent.tapIsEnabled(tap: tap) else { return }
+        CGEvent.tapEnable(tap: tap, enable: true)
     }
 
     private func installNSEventFallbacksIfNeeded() {
@@ -835,18 +895,37 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func handleCGEvent(type: CGEventType, event: CGEvent) {
+    private func handleCGEvent(type: CGEventType, event: CGEvent, generation: UInt64) {
+        lifecycleLock.lock()
+        let tapValid = isStarted && tapGeneration == generation && eventTap != nil
+        let shouldListen = desiredTapEnabled
+        lifecycleLock.unlock()
+
+        guard tapValid else { return }
+
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            ensureEventTapEnabled()
+            if shouldListen {
+                ensureEventTapEnabled()
+            }
             return
         }
+
+        guard shouldListen else { return }
 
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) == 1
         let flags = event.flags
-        let timestamp = ProcessInfo.processInfo.systemUptime
+        let fallbackNow = ProcessInfo.processInfo.systemUptime
+        let timestamp = Self.resolveEventTimestamp(cgTimestampNs: event.timestamp, fallbackNow: fallbackNow)
 
-        processEvent(type: type, keyCode: keyCode, isAutoRepeat: isAutoRepeat, flags: flags, timestamp: timestamp)
+        processEvent(
+            type: type,
+            keyCode: keyCode,
+            isAutoRepeat: isAutoRepeat,
+            flags: flags,
+            timestamp: timestamp,
+            expectedGeneration: generation
+        )
     }
 
     /// Ensures pre-TCC audition still fires when `AppDelegate`'s popover keyDown monitor
@@ -857,10 +936,11 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         modifierFlags: NSEvent.ModifierFlags,
         eventTimestamp: TimeInterval
     ) {
-        guard !hasActiveTap else { return }
+        guard !hasActiveTap, isMonitorStarted() else { return }
         guard shouldProcessLocalKeyDown(keyCode: keyCode, eventTimestamp: eventTimestamp) else { return }
         let cgFlags = CGEventFlags(rawValue: UInt64(modifierFlags.rawValue))
-        let timestamp = ProcessInfo.processInfo.systemUptime
+        let fallbackNow = ProcessInfo.processInfo.systemUptime
+        let timestamp = Self.resolveEventTimestamp(seconds: eventTimestamp, fallbackNow: fallbackNow)
         processEvent(type: .keyDown, keyCode: keyCode, isAutoRepeat: isAutoRepeat, flags: cgFlags, timestamp: timestamp)
     }
 
@@ -876,6 +956,7 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
     }
 
     private func handleNSEvent(_ event: NSEvent) {
+        guard isMonitorStarted() else { return }
         let type: CGEventType
         let isAutoRepeat: Bool
         switch event.type {
@@ -896,8 +977,19 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         }
 
         let cgFlags = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))
-        let timestamp = ProcessInfo.processInfo.systemUptime
+        let fallbackNow = ProcessInfo.processInfo.systemUptime
+        let timestamp = Self.resolveEventTimestamp(seconds: event.timestamp, fallbackNow: fallbackNow)
         processEvent(type: type, keyCode: event.keyCode, isAutoRepeat: isAutoRepeat, flags: cgFlags, timestamp: timestamp)
+    }
+
+    private func isMonitorStarted(expectedGeneration: UInt64? = nil) -> Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        guard isStarted else { return false }
+        if let expectedGeneration {
+            return tapGeneration == expectedGeneration
+        }
+        return true
     }
 
     private func processEvent(
@@ -905,8 +997,10 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         keyCode: UInt16,
         isAutoRepeat: Bool,
         flags: CGEventFlags,
-        timestamp: TimeInterval
+        timestamp: TimeInterval,
+        expectedGeneration: UInt64? = nil
     ) {
+        guard isMonitorStarted(expectedGeneration: expectedGeneration) else { return }
         let settings = AppSettings.shared.snapshot()
         guard settings.isEnabled else { return }
 
@@ -988,7 +1082,8 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
                 keyCode: keyCode,
                 keyGroup: group,
                 mode: settings.velocityMode,
-                settings: settings
+                settings: settings,
+                isRepeat: decision.isRepeat
             )
             tier = result.tier
             volumeMultiplier = result.volumeMultiplier
@@ -1004,6 +1099,8 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
             impactG = nil
             sourceDescription = "Release"
         }
+
+        guard isMonitorStarted(expectedGeneration: expectedGeneration) else { return }
 
         SoundEngine.shared.play(
             group: group,

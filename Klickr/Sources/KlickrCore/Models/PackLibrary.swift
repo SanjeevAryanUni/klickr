@@ -57,30 +57,74 @@ public enum PackLibraryError: LocalizedError, Equatable, Sendable {
     }
 }
 
+public struct PackDeletionRollback: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let pack: SoundPack
+    public let rollbackURL: URL
+    public let wasSelected: Bool
+    public let createdAt: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        pack: SoundPack,
+        rollbackURL: URL,
+        wasSelected: Bool,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.pack = pack
+        self.rollbackURL = rollbackURL
+        self.wasSelected = wasSelected
+        self.createdAt = createdAt
+    }
+}
+
 public final class PackLibrary: ObservableObject, @unchecked Sendable {
     public static let shared = PackLibrary()
 
     public static let maxImportBytes: Int64 = 50 * 1024 * 1024
     public static let maxImportFileCount: Int = 200
+    public static let minSupportedSampleRate: Double = 8_000
+    public static let maxSupportedSampleRate: Double = 192_000
+    public static let maxSupportedChannels: AVAudioChannelCount = 8
+    public static let maxSupportedAudioDurationSeconds: Double = 15.0
+    public static let maxSupportedAudioFrames: AVAudioFramePosition = 2_880_000
+    static let stagingPrefix = ".importing-"
     private static let maxManifestBytes: Int64 = 2 * 1024 * 1024
     private static let allowedMetadataFiles: Set<String> = [
         "LICENSE", "LICENSE.txt", "LICENSE.md", "README.md", "CREDITS.md"
     ]
 
     @Published public private(set) var packs: [SoundPack] = []
+    @Published public private(set) var pendingRollback: PackDeletionRollback? = nil
 
+    private let customPacksDirectoryOverride: URL?
+    private let rollbackDirectoryOverride: URL?
     private let lock = NSLock()
     private var cachedPacks: [SoundPack] = []
     private var cachedPacksById: [String: SoundPack] = [:]
+    private var activeStagingNames: Set<String> = []
+    private var currentPendingRollback: PackDeletionRollback?
+    private var pendingCommitWorkItem: DispatchWorkItem?
 
-    private init() {}
+    public init(customPacksDirectoryOverride: URL? = nil, rollbackDirectoryOverride: URL? = nil) {
+        self.customPacksDirectoryOverride = customPacksDirectoryOverride
+        self.rollbackDirectoryOverride = rollbackDirectoryOverride
+    }
 
     public var customPacksDirectory: URL {
+        if let customPacksDirectoryOverride {
+            return customPacksDirectoryOverride
+        }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         return appSupport
             .appendingPathComponent("Klickr", isDirectory: true)
             .appendingPathComponent("SoundPacks", isDirectory: true)
+    }
+
+    private var rollbackRootDirectory: URL {
+        rollbackDirectoryOverride ?? FileManager.default.temporaryDirectory
     }
 
     public func reload() {
@@ -92,6 +136,8 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
         let customDir = customPacksDirectory
         var isDir: ObjCBool = false
         if fm.fileExists(atPath: customDir.path, isDirectory: &isDir), isDir.boolValue {
+            cleanupOrphanedStagingDirectories(in: customDir)
+
             let loadedCustom = SoundPackLoader.shared.loadPacks(from: customDir, isCustom: true)
             var seenIds = builtInIds
             for pack in loadedCustom {
@@ -112,6 +158,42 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
         }
 
         publishPacks(combined)
+    }
+
+    /// Removes orphaned `.importing-*` staging folders left by interrupted imports while
+    /// preserving any valid pack directories and active in-progress staging directories.
+    public func cleanupOrphanedStagingDirectories(in directory: URL) {
+        let fm = FileManager.default
+        let resolvedDir = directory.resolvingSymlinksInPath().standardizedFileURL
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: resolvedDir.path, isDirectory: &isDir), isDir.boolValue else {
+            return
+        }
+        guard let entries = try? fm.contentsOfDirectory(
+            at: resolvedDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            return
+        }
+
+        lock.lock()
+        let activeNames = activeStagingNames
+        lock.unlock()
+
+        for entryURL in entries {
+            let name = entryURL.lastPathComponent
+            guard name.hasPrefix(Self.stagingPrefix), !activeNames.contains(name) else {
+                continue
+            }
+            guard let values = try? entryURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isSymbolicLink != true,
+                  values.isDirectory == true,
+                  SoundPack.isStrictlyInside(entryURL, directory: resolvedDir) else {
+                continue
+            }
+            try? fm.removeItem(at: entryURL)
+        }
     }
 
     public func pack(withId id: String) -> SoundPack? {
@@ -229,12 +311,20 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
             throw PackLibraryError.duplicatePackID(pack.id)
         }
 
-        let stagingURL = resolvedCustomRoot.appendingPathComponent(".importing-\(UUID().uuidString)", isDirectory: true)
+        let stagingName = "\(Self.stagingPrefix)\(UUID().uuidString)"
+        let stagingURL = resolvedCustomRoot.appendingPathComponent(stagingName, isDirectory: true)
+        lock.lock()
+        activeStagingNames.insert(stagingName)
+        lock.unlock()
+
         var committed = false
         defer {
             if !committed {
                 try? fm.removeItem(at: stagingURL)
             }
+            lock.lock()
+            activeStagingNames.remove(stagingName)
+            lock.unlock()
         }
 
         do {
@@ -285,6 +375,21 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
             throw PackLibraryError.ioFailure(error.localizedDescription)
         }
 
+        // If an undo buffer held an older copy of the same ID, retire it cleanly now that the new one landed.
+        var obsoleteRollback: PackDeletionRollback?
+        lock.lock()
+        if let pending = currentPendingRollback, pending.pack.id.lowercased() == pack.id.lowercased() {
+            obsoleteRollback = pending
+            currentPendingRollback = nil
+            pendingCommitWorkItem?.cancel()
+            pendingCommitWorkItem = nil
+        }
+        lock.unlock()
+        if let obsoleteRollback {
+            commitRemovedCustomPack(obsoleteRollback)
+            publishPendingRollback(nil)
+        }
+
         pack.directoryURL = destinationURL
         pack.isCustom = true
         reload()
@@ -292,6 +397,175 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
     }
 
     public func removeCustomPack(id: String) throws {
+        let targetURL = try validatedCustomPackURL(for: id)
+        do {
+            try FileManager.default.removeItem(at: targetURL)
+        } catch {
+            throw PackLibraryError.ioFailure(error.localizedDescription)
+        }
+        reload()
+    }
+
+    /// Moves a custom pack into an isolated temporary rollback directory so it can be restored within an Undo window.
+    public func stageCustomPackRemoval(id: String, wasSelected: Bool = false) throws -> PackDeletionRollback {
+        let targetURL = try validatedCustomPackURL(for: id)
+        let packInfo = currentPacks().first(where: { $0.id.lowercased() == id.lowercased() }) ?? SoundPack(
+            schemaVersion: 2,
+            id: id,
+            name: id,
+            type: "Custom",
+            description: "",
+            author: "",
+            keyGroups: [],
+            directoryURL: targetURL,
+            isCustom: true
+        )
+
+        let fm = FileManager.default
+        let rollbackContainer = rollbackRootDirectory
+            .appendingPathComponent("klickr-pack-undo-\(UUID().uuidString)", isDirectory: true)
+        let rollbackURL = rollbackContainer.appendingPathComponent(packInfo.id, isDirectory: true)
+
+        do {
+            try fm.createDirectory(at: rollbackContainer, withIntermediateDirectories: true)
+            try fm.moveItem(at: targetURL, to: rollbackURL)
+        } catch {
+            try? fm.removeItem(at: rollbackContainer)
+            throw PackLibraryError.ioFailure(error.localizedDescription)
+        }
+
+        reload()
+        return PackDeletionRollback(
+            pack: packInfo,
+            rollbackURL: rollbackURL,
+            wasSelected: wasSelected
+        )
+    }
+
+    /// Moves a previously staged custom pack back from its temporary rollback directory into `customPacksDirectory`.
+    @discardableResult
+    public func restoreRemovedCustomPack(_ rollback: PackDeletionRollback) throws -> SoundPack {
+        let fm = FileManager.default
+        guard Self.isValidPackID(rollback.pack.id) else {
+            throw PackLibraryError.invalidPackID(rollback.pack.id)
+        }
+        var isRollbackDir: ObjCBool = false
+        guard fm.fileExists(atPath: rollback.rollbackURL.path, isDirectory: &isRollbackDir), isRollbackDir.boolValue else {
+            throw PackLibraryError.packNotFound(rollback.pack.id)
+        }
+
+        let customRoot = customPacksDirectory
+        do {
+            try fm.createDirectory(at: customRoot, withIntermediateDirectories: true)
+        } catch {
+            throw PackLibraryError.ioFailure(error.localizedDescription)
+        }
+
+        let resolvedRoot = customRoot.resolvingSymlinksInPath().standardizedFileURL
+        let destinationURL = resolvedRoot.appendingPathComponent(rollback.pack.id, isDirectory: true).standardizedFileURL
+        guard SoundPack.isStrictlyInside(destinationURL, directory: resolvedRoot) else {
+            throw PackLibraryError.invalidPackID(rollback.pack.id)
+        }
+        if fm.fileExists(atPath: destinationURL.path) {
+            throw PackLibraryError.duplicatePackID(rollback.pack.id)
+        }
+
+        do {
+            try fm.moveItem(at: rollback.rollbackURL, to: destinationURL)
+        } catch {
+            throw PackLibraryError.ioFailure(error.localizedDescription)
+        }
+
+        try? fm.removeItem(at: rollback.rollbackURL.deletingLastPathComponent())
+        reload()
+        return pack(withId: rollback.pack.id) ?? {
+            var restored = rollback.pack
+            restored.directoryURL = destinationURL
+            restored.isCustom = true
+            return restored
+        }()
+    }
+
+    public func commitRemovedCustomPack(_ rollback: PackDeletionRollback) {
+        let containerURL = rollback.rollbackURL.deletingLastPathComponent()
+        try? FileManager.default.removeItem(at: containerURL)
+    }
+
+    @discardableResult
+    public func beginTimedRemoval(
+        id: String,
+        wasSelected: Bool = false,
+        undoWindow: TimeInterval = 5.0
+    ) throws -> PackDeletionRollback {
+        commitPendingRemoval()
+
+        let rollback = try stageCustomPackRemoval(id: id, wasSelected: wasSelected)
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.commitPendingRemovalIfMatching(id: rollback.id)
+        }
+
+        lock.lock()
+        currentPendingRollback = rollback
+        pendingCommitWorkItem = workItem
+        lock.unlock()
+
+        publishPendingRollback(rollback)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, undoWindow), execute: workItem)
+        return rollback
+    }
+
+    @discardableResult
+    public func undoPendingRemoval() throws -> (pack: SoundPack, wasSelected: Bool)? {
+        lock.lock()
+        guard let rollback = currentPendingRollback else {
+            lock.unlock()
+            return nil
+        }
+        currentPendingRollback = nil
+        pendingCommitWorkItem?.cancel()
+        pendingCommitWorkItem = nil
+        lock.unlock()
+
+        publishPendingRollback(nil)
+
+        do {
+            let restored = try restoreRemovedCustomPack(rollback)
+            return (restored, rollback.wasSelected)
+        } catch {
+            commitRemovedCustomPack(rollback)
+            throw error
+        }
+    }
+
+    public func commitPendingRemoval() {
+        lock.lock()
+        let rollback = currentPendingRollback
+        currentPendingRollback = nil
+        pendingCommitWorkItem?.cancel()
+        pendingCommitWorkItem = nil
+        lock.unlock()
+
+        if let rollback {
+            commitRemovedCustomPack(rollback)
+        }
+        publishPendingRollback(nil)
+    }
+
+    private func commitPendingRemovalIfMatching(id: String) {
+        lock.lock()
+        guard let rollback = currentPendingRollback, rollback.id == id else {
+            lock.unlock()
+            return
+        }
+        currentPendingRollback = nil
+        pendingCommitWorkItem = nil
+        lock.unlock()
+
+        commitRemovedCustomPack(rollback)
+        publishPendingRollback(nil)
+    }
+
+    private func validatedCustomPackURL(for id: String) throws -> URL {
         guard Self.isValidPackID(id) else {
             throw PackLibraryError.invalidPackID(id)
         }
@@ -319,13 +593,7 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
             throw PackLibraryError.packNotFound(id)
         }
 
-        do {
-            try fm.removeItem(at: targetURL)
-        } catch {
-            throw PackLibraryError.ioFailure(error.localizedDescription)
-        }
-
-        reload()
+        return targetURL
     }
 
     // MARK: - Validation Helpers
@@ -342,6 +610,24 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
             }
         }
         return true
+    }
+
+    public static func isValidAudioMetadata(
+        sampleRate: Double,
+        channelCount: AVAudioChannelCount,
+        frameLength: AVAudioFramePosition
+    ) -> Bool {
+        guard sampleRate.isFinite,
+              sampleRate >= minSupportedSampleRate,
+              sampleRate <= maxSupportedSampleRate,
+              channelCount >= 1,
+              channelCount <= maxSupportedChannels,
+              frameLength > 0,
+              frameLength <= maxSupportedAudioFrames else {
+            return false
+        }
+        let durationSeconds = Double(frameLength) / sampleRate
+        return durationSeconds.isFinite && durationSeconds <= maxSupportedAudioDurationSeconds
     }
 
     private static func isASCIIAlphanumeric(_ scalar: Unicode.Scalar) -> Bool {
@@ -474,9 +760,21 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
     private func verifyAudioDecodable(url: URL, relativePath: String) throws {
         do {
             let file = try AVAudioFile(forReading: url)
-            guard file.length > 0,
-                  file.processingFormat.sampleRate > 0,
-                  file.processingFormat.channelCount > 0 else {
+            let format = file.processingFormat
+            guard Self.isValidAudioMetadata(
+                sampleRate: format.sampleRate,
+                channelCount: format.channelCount,
+                frameLength: file.length
+            ) else {
+                throw PackLibraryError.unreadableAudioFile(relativePath)
+            }
+
+            let probeFrames = AVAudioFrameCount(min(file.length, 4096))
+            guard let probeBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: probeFrames) else {
+                throw PackLibraryError.unreadableAudioFile(relativePath)
+            }
+            try file.read(into: probeBuffer, frameCount: probeFrames)
+            guard probeBuffer.frameLength > 0 else {
                 throw PackLibraryError.unreadableAudioFile(relativePath)
             }
         } catch let error as PackLibraryError {
@@ -503,6 +801,16 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
         } else {
             DispatchQueue.main.async { [weak self] in
                 self?.packs = newPacks
+            }
+        }
+    }
+
+    private func publishPendingRollback(_ rollback: PackDeletionRollback?) {
+        if Thread.isMainThread {
+            self.pendingRollback = rollback
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.pendingRollback = rollback
             }
         }
     }

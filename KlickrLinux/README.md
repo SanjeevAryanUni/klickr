@@ -37,11 +37,11 @@ sudo apt install rustc cargo libasound2-dev pkg-config
 # Run cross-platform pure-Rust unit tests (works on Linux, macOS, and Windows)
 cargo test --manifest-path KlickrLinux/Cargo.toml
 
-# Build optimized native binary (~2 MB, zero GUI dependencies)
-cargo build --release --manifest-path KlickrLinux/Cargo.toml
+# Build optimized native binary (~2 MB, zero GUI dependencies) for x86_64 or aarch64
+RUSTFLAGS="-D warnings" cargo build --release --manifest-path KlickrLinux/Cargo.toml
 ```
 
-The built binary is written to `KlickrLinux/target/release/klickr`.
+The built binary is written to `KlickrLinux/target/release/klickr`. Release builds are provided for both `x86_64` and `aarch64` (`arm64`), including RPM packages (`.x86_64.rpm` / `.aarch64.rpm`) that install `/usr/bin/klickr`, `/usr/share/klickr/SoundPacks`, `/usr/lib/systemd/user/klickr.service`, `/usr/share/applications/klickr.desktop`, and `/usr/share/icons/hicolor/512x512/apps/klickr.png`.
 
 ---
 
@@ -76,6 +76,9 @@ klickr
 Configure settings (persisted atomically to `${XDG_CONFIG_HOME:-~/.config}/klickr/config.json` and live-reloaded by a running daemon within ~1s):
 
 ```bash
+klickr --status             # show enabled/disabled state, active pack, DSP settings, systemd, audio/mic
+klickr --enable             # enable keystroke sounds (persisted & live-reloaded within ~1s)
+klickr --disable            # mute/disable keystroke sounds (persisted & live-reloaded within ~1s)
 klickr --list-packs
 klickr --pack holy-panda
 klickr --volume 75
@@ -86,7 +89,7 @@ klickr --release on         # on | off
 klickr --spatial on         # on | off
 klickr --pitch on           # on | off
 klickr --test               # play one preview keystroke via PipeWire/ALSA
-klickr --doctor             # check packs, audio output, evdev access, mic monitor
+klickr --doctor             # check enabled state, systemd unit, packs, audio output, evdev access, mic monitor
 ```
 
 Flags can also be combined (for example: `klickr --pack cherry-mx-blue --volume 60 --test`).
@@ -95,17 +98,21 @@ Flags can also be combined (for example: `klickr --pack cherry-mx-blue --volume 
 
 ## Auto-Start with systemd (User Service)
 
-Install, enable, and start `~/.config/systemd/user/klickr.service` (ordered after `pipewire.service`, `pipewire-pulse.service`, and `sound.target`):
+Install, enable, and start `~/.config/systemd/user/klickr.service` (ordered after `pipewire.service`, `pipewire-pulse.service`, and `sound.target`, using `WantedBy=default.target` so both desktop sessions and headless SSH/TTY sessions work):
 
 ```bash
 # Install and start using the current binary path
 ./KlickrLinux/target/release/klickr --install-service
 
+# Or enable the system-installed unit when installed via RPM (/usr/lib/systemd/user/klickr.service)
+systemctl --user enable --now klickr.service
+
 # Check status or logs
+klickr --status
 systemctl --user status klickr.service
 journalctl --user -u klickr.service -f
 
-# Stop, disable, and remove the unit file
+# Stop, disable, and remove the user unit file
 ./KlickrLinux/target/release/klickr --uninstall-service
 ```
 
@@ -119,6 +126,6 @@ Built-in Schema v2 packs are searched in order:
 2. `<exe_dir>/../share/klickr/SoundPacks`
 3. `/usr/share/klickr/SoundPacks`
 4. `$XDG_DATA_HOME/klickr/SoundPacks` (and `~/.local/share/klickr/SoundPacks` fallback even when `XDG_DATA_HOME` is customized)
-5. Development repo paths (`../Klickr/Sources/KlickrCore/Resources/SoundPacks`, etc.)
+5. Development repo paths (`../Klickr/Sources/KlickrCore/Resources/SoundPacks`, etc., gated behind `cfg!(debug_assertions)` for CWD-relative paths)
 
 Custom packs are merged from `~/.config/klickr/SoundPacks` (validated with the same strict Schema v2 and symlink-safety checks as macOS and Windows).

@@ -214,6 +214,7 @@ fn build_default_stream(
 }
 
 /// Zero-allocation chunked format converter using a fixed stack scratch buffer.
+/// Batches both `<= 8` and `> 8` channel layouts cleanly (avoiding per-frame locking).
 fn render_converted<T: Copy>(
     out: &mut [T],
     channels: usize,
@@ -221,10 +222,12 @@ fn render_converted<T: Copy>(
     mixer: &Mixer,
     convert: impl Fn(f32) -> T,
 ) {
+    if channels == 0 || out.is_empty() {
+        return;
+    }
     let mut scratch = [0.0f32; 512];
-    let effective_ch = channels.min(8).max(1);
-    let max_chunk_samples = (scratch.len() / effective_ch) * effective_ch;
     if channels <= 8 {
+        let max_chunk_samples = (scratch.len() / channels) * channels;
         for chunk in out.chunks_mut(max_chunk_samples) {
             let n = chunk.len();
             mixer.render(&mut scratch[..n], channels, sample_rate);
@@ -233,14 +236,57 @@ fn render_converted<T: Copy>(
             }
         }
     } else {
-        for frame in out.chunks_mut(channels) {
-            mixer.render(&mut scratch[..2], 2, sample_rate);
-            frame[0] = convert(scratch[0]);
-            frame[1] = convert(scratch[1]);
-            let silence = convert(0.0);
-            for extra in &mut frame[2..] {
-                *extra = silence;
+        let max_stereo_frames = scratch.len() / 2;
+        let max_out_samples = max_stereo_frames * channels;
+        let silence = convert(0.0);
+        for out_chunk in out.chunks_mut(max_out_samples) {
+            let frame_count = out_chunk.len() / channels;
+            if frame_count == 0 {
+                out_chunk.fill(silence);
+                break;
             }
+            let stereo_samples = frame_count * 2;
+            mixer.render(&mut scratch[..stereo_samples], 2, sample_rate);
+            for (frame_idx, frame) in out_chunk.chunks_mut(channels).enumerate() {
+                if frame.len() < channels || frame.len() < 2 {
+                    frame.fill(silence);
+                    break;
+                }
+                let base = frame_idx * 2;
+                frame[0] = convert(scratch[base]);
+                frame[1] = convert(scratch[base + 1]);
+                for extra in &mut frame[2..] {
+                    *extra = silence;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_converted_batches_high_channel_counts_cleanly() {
+        let mixer = Mixer::new();
+        // 300 frames * 10 channels > 256-frame scratch batch, exercises multi-batch chunking.
+        let mut out = vec![99i16; 300 * 10];
+        render_converted(&mut out, 10, 48_000, &mixer, |s| {
+            (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+        });
+        assert!(out.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn render_converted_handles_partial_multichannel_frames_safely() {
+        let mixer = Mixer::new();
+        for len in [1usize, 5, 300 * 10 + 1, 300 * 10 + 5] {
+            let mut out = vec![77i16; len];
+            render_converted(&mut out, 10, 48_000, &mixer, |s| {
+                (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+            });
+            assert!(out.iter().all(|&v| v == 0), "len={len}");
         }
     }
 }

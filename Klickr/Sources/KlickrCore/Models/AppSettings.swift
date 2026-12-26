@@ -1,3 +1,5 @@
+import AppKit
+import Carbon
 import Foundation
 import Combine
 import ServiceManagement
@@ -33,6 +35,8 @@ public struct SettingsSnapshot: Sendable, Equatable {
     public let playKeyRepeat: Bool
     public let autoMuteOnMic: Bool
     public let hotkeyEnabled: Bool
+    public let hotkeyKeyCode: UInt32
+    public let hotkeyModifiers: UInt32
     public let excludedBundleIds: [String]
     public let softThresholdG: Double
     public let mediumThresholdG: Double
@@ -56,6 +60,8 @@ public struct SettingsSnapshot: Sendable, Equatable {
         playKeyRepeat: Bool,
         autoMuteOnMic: Bool,
         hotkeyEnabled: Bool,
+        hotkeyKeyCode: UInt32 = AppSettings.defaultHotkeyKeyCode,
+        hotkeyModifiers: UInt32 = AppSettings.defaultHotkeyModifiers,
         excludedBundleIds: [String],
         softThresholdG: Double,
         mediumThresholdG: Double,
@@ -78,6 +84,8 @@ public struct SettingsSnapshot: Sendable, Equatable {
         self.playKeyRepeat = playKeyRepeat
         self.autoMuteOnMic = autoMuteOnMic
         self.hotkeyEnabled = hotkeyEnabled
+        self.hotkeyKeyCode = hotkeyKeyCode
+        self.hotkeyModifiers = hotkeyModifiers
         self.excludedBundleIds = excludedBundleIds
         self.softThresholdG = softThresholdG
         self.mediumThresholdG = mediumThresholdG
@@ -99,6 +107,10 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
     public static let defaultSoftThresholdG = 0.012
     public static let defaultMediumThresholdG = 0.028
     public static let defaultHardThresholdG = 0.055
+    public static let defaultHotkeyKeyCode: UInt32 = UInt32(kVK_ANSI_M) // 46
+    public static let defaultHotkeyModifiers: UInt32 = UInt32(cmdKey | shiftKey)
+    public static let supportedHotkeyModifierMask: UInt32 = UInt32(cmdKey | shiftKey | optionKey | controlKey)
+    public static let requiredHotkeyModifierMask: UInt32 = UInt32(cmdKey | optionKey | controlKey)
 
     private let defaults: UserDefaults
     private let managesSystemService: Bool
@@ -123,6 +135,8 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         static let playKeyRepeat = "playKeyRepeat"
         static let autoMuteOnMic = "autoMuteOnMic"
         static let hotkeyEnabled = "hotkeyEnabled"
+        static let hotkeyKeyCode = "hotkeyKeyCode"
+        static let hotkeyModifiers = "hotkeyModifiers"
         static let excludedBundleIds = "excludedBundleIds"
         static let softThresholdG = "softThresholdG"
         static let mediumThresholdG = "mediumThresholdG"
@@ -277,6 +291,38 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         }
     }
 
+    @Published public var hotkeyKeyCode: UInt32 {
+        didSet {
+            let sanitized = Self.sanitizeHotkeyKeyCode(hotkeyKeyCode)
+            if sanitized != hotkeyKeyCode {
+                hotkeyKeyCode = sanitized
+                return
+            }
+            defaults.set(Int(sanitized), forKey: Keys.hotkeyKeyCode)
+            commitSnapshot()
+        }
+    }
+
+    @Published public var hotkeyModifiers: UInt32 {
+        didSet {
+            let sanitized = Self.sanitizeHotkeyModifiers(hotkeyModifiers)
+            if sanitized != hotkeyModifiers {
+                hotkeyModifiers = sanitized
+                return
+            }
+            defaults.set(Int(sanitized), forKey: Keys.hotkeyModifiers)
+            commitSnapshot()
+        }
+    }
+
+    public var hotkeyDisplayString: String {
+        Self.hotkeyDisplayString(keyCode: hotkeyKeyCode, modifiers: hotkeyModifiers)
+    }
+
+    public var isDefaultHotkey: Bool {
+        hotkeyKeyCode == Self.defaultHotkeyKeyCode && hotkeyModifiers == Self.defaultHotkeyModifiers
+    }
+
     @Published public var excludedBundleIds: [String] {
         didSet {
             let normalized = Self.normalizeBundleIds(excludedBundleIds)
@@ -374,6 +420,26 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         let initialPlayKeyRepeat = userDefaults.object(forKey: Keys.playKeyRepeat) == nil ? false : userDefaults.bool(forKey: Keys.playKeyRepeat)
         let initialAutoMuteOnMic = userDefaults.object(forKey: Keys.autoMuteOnMic) == nil ? true : userDefaults.bool(forKey: Keys.autoMuteOnMic)
         let initialHotkeyEnabled = userDefaults.object(forKey: Keys.hotkeyEnabled) == nil ? true : userDefaults.bool(forKey: Keys.hotkeyEnabled)
+        let initialHotkeyKeyCode: UInt32 = {
+            guard let raw = userDefaults.object(forKey: Keys.hotkeyKeyCode) as? NSNumber else {
+                return Self.defaultHotkeyKeyCode
+            }
+            let intVal = raw.intValue
+            guard intVal >= 0, let code = UInt32(exactly: intVal) else {
+                return Self.defaultHotkeyKeyCode
+            }
+            return Self.sanitizeHotkeyKeyCode(code)
+        }()
+        let initialHotkeyModifiers: UInt32 = {
+            guard let raw = userDefaults.object(forKey: Keys.hotkeyModifiers) as? NSNumber else {
+                return Self.defaultHotkeyModifiers
+            }
+            let intVal = raw.intValue
+            guard intVal >= 0, let mods = UInt32(exactly: intVal) else {
+                return Self.defaultHotkeyModifiers
+            }
+            return Self.sanitizeHotkeyModifiers(mods)
+        }()
         let initialExcluded = Self.normalizeBundleIds(userDefaults.stringArray(forKey: Keys.excludedBundleIds) ?? [])
         let initialSoftG = userDefaults.object(forKey: Keys.softThresholdG) == nil
             ? Self.defaultSoftThresholdG
@@ -402,6 +468,8 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         self.playKeyRepeat = initialPlayKeyRepeat
         self.autoMuteOnMic = initialAutoMuteOnMic
         self.hotkeyEnabled = initialHotkeyEnabled
+        self.hotkeyKeyCode = initialHotkeyKeyCode
+        self.hotkeyModifiers = initialHotkeyModifiers
         self.excludedBundleIds = initialExcluded
         self.softThresholdG = initialSoftG
         self.mediumThresholdG = initialMediumG
@@ -425,6 +493,8 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
             playKeyRepeat: initialPlayKeyRepeat,
             autoMuteOnMic: initialAutoMuteOnMic,
             hotkeyEnabled: initialHotkeyEnabled,
+            hotkeyKeyCode: initialHotkeyKeyCode,
+            hotkeyModifiers: initialHotkeyModifiers,
             excludedBundleIds: initialExcluded,
             softThresholdG: initialSoftG,
             mediumThresholdG: initialMediumG,
@@ -446,6 +516,11 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         hardThresholdG = Self.defaultHardThresholdG
     }
 
+    public func resetHotkey() {
+        hotkeyKeyCode = Self.defaultHotkeyKeyCode
+        hotkeyModifiers = Self.defaultHotkeyModifiers
+    }
+
     /// Resets audio, feel, and rule preferences to factory defaults while keeping macOS Login Item
     /// registration untouched.
     public func resetAllDefaults() {
@@ -465,6 +540,7 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         playKeyRepeat = false
         autoMuteOnMic = true
         hotkeyEnabled = true
+        resetHotkey()
         excludedBundleIds = []
     }
 
@@ -545,6 +621,8 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
             playKeyRepeat: playKeyRepeat,
             autoMuteOnMic: autoMuteOnMic,
             hotkeyEnabled: hotkeyEnabled,
+            hotkeyKeyCode: hotkeyKeyCode,
+            hotkeyModifiers: hotkeyModifiers,
             excludedBundleIds: excludedBundleIds,
             softThresholdG: softThresholdG,
             mediumThresholdG: mediumThresholdG,
@@ -603,5 +681,172 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
             result.append(trimmed)
         }
         return result.sorted()
+    }
+
+    // MARK: - Hotkey Formatting & Sanitization
+
+    public static func sanitizeHotkeyKeyCode(_ keyCode: UInt32) -> UInt32 {
+        guard keyCode <= 127, !isModifierKeyCode(UInt16(keyCode)) else {
+            return defaultHotkeyKeyCode
+        }
+        return keyCode
+    }
+
+    public static func sanitizeHotkeyModifiers(_ modifiers: UInt32) -> UInt32 {
+        let masked = modifiers & supportedHotkeyModifierMask
+        guard (masked & requiredHotkeyModifierMask) != 0 else {
+            return defaultHotkeyModifiers
+        }
+        return masked
+    }
+
+    public static func isModifierKeyCode(_ keyCode: UInt16) -> Bool {
+        (54...63).contains(keyCode)
+    }
+
+    public static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
+        var result: UInt32 = 0
+        if flags.contains(.control) { result |= UInt32(controlKey) }
+        if flags.contains(.option)  { result |= UInt32(optionKey) }
+        if flags.contains(.command) { result |= UInt32(cmdKey) }
+        if flags.contains(.shift)   { result |= UInt32(shiftKey) }
+        return result
+    }
+
+    public static func cocoaModifierFlags(from carbonModifiers: UInt32) -> NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        if (carbonModifiers & UInt32(controlKey)) != 0 { flags.insert(.control) }
+        if (carbonModifiers & UInt32(optionKey)) != 0  { flags.insert(.option) }
+        if (carbonModifiers & UInt32(cmdKey)) != 0     { flags.insert(.command) }
+        if (carbonModifiers & UInt32(shiftKey)) != 0   { flags.insert(.shift) }
+        return flags
+    }
+
+    /// Formats a Carbon hotkey pair into compact macOS shortcut notation (e.g. "⌘⇧M", "⌃⌥K").
+    public static func hotkeyDisplayString(keyCode: UInt32, modifiers: UInt32) -> String {
+        var prefix = ""
+        if (modifiers & UInt32(controlKey)) != 0 { prefix += "⌃" }
+        if (modifiers & UInt32(optionKey)) != 0  { prefix += "⌥" }
+        if (modifiers & UInt32(cmdKey)) != 0     { prefix += "⌘" }
+        if (modifiers & UInt32(shiftKey)) != 0   { prefix += "⇧" }
+        return prefix + keyDisplayName(for: keyCode)
+    }
+
+    public static func keyDisplayName(for keyCode: UInt32) -> String {
+        switch Int(keyCode) {
+        case kVK_ANSI_A: return "A"
+        case kVK_ANSI_B: return "B"
+        case kVK_ANSI_C: return "C"
+        case kVK_ANSI_D: return "D"
+        case kVK_ANSI_E: return "E"
+        case kVK_ANSI_F: return "F"
+        case kVK_ANSI_G: return "G"
+        case kVK_ANSI_H: return "H"
+        case kVK_ANSI_I: return "I"
+        case kVK_ANSI_J: return "J"
+        case kVK_ANSI_K: return "K"
+        case kVK_ANSI_L: return "L"
+        case kVK_ANSI_M: return "M"
+        case kVK_ANSI_N: return "N"
+        case kVK_ANSI_O: return "O"
+        case kVK_ANSI_P: return "P"
+        case kVK_ANSI_Q: return "Q"
+        case kVK_ANSI_R: return "R"
+        case kVK_ANSI_S: return "S"
+        case kVK_ANSI_T: return "T"
+        case kVK_ANSI_U: return "U"
+        case kVK_ANSI_V: return "V"
+        case kVK_ANSI_W: return "W"
+        case kVK_ANSI_X: return "X"
+        case kVK_ANSI_Y: return "Y"
+        case kVK_ANSI_Z: return "Z"
+        case kVK_ANSI_0: return "0"
+        case kVK_ANSI_1: return "1"
+        case kVK_ANSI_2: return "2"
+        case kVK_ANSI_3: return "3"
+        case kVK_ANSI_4: return "4"
+        case kVK_ANSI_5: return "5"
+        case kVK_ANSI_6: return "6"
+        case kVK_ANSI_7: return "7"
+        case kVK_ANSI_8: return "8"
+        case kVK_ANSI_9: return "9"
+        case kVK_ANSI_Minus: return "-"
+        case kVK_ANSI_Equal: return "="
+        case kVK_ANSI_LeftBracket: return "["
+        case kVK_ANSI_RightBracket: return "]"
+        case kVK_ANSI_Backslash: return "\\"
+        case kVK_ANSI_Semicolon: return ";"
+        case kVK_ANSI_Quote: return "'"
+        case kVK_ANSI_Comma: return ","
+        case kVK_ANSI_Period: return "."
+        case kVK_ANSI_Slash: return "/"
+        case kVK_ANSI_Grave: return "`"
+        case kVK_Space: return "Space"
+        case kVK_Return: return "↩"
+        case kVK_ANSI_KeypadEnter: return "⌤"
+        case kVK_Tab: return "⇥"
+        case kVK_Delete: return "⌫"
+        case kVK_ForwardDelete: return "⌦"
+        case kVK_Escape: return "⎋"
+        case kVK_LeftArrow: return "←"
+        case kVK_RightArrow: return "→"
+        case kVK_DownArrow: return "↓"
+        case kVK_UpArrow: return "↑"
+        case kVK_Home: return "↖"
+        case kVK_End: return "↘"
+        case kVK_PageUp: return "⇞"
+        case kVK_PageDown: return "⇟"
+        case kVK_F1: return "F1"
+        case kVK_F2: return "F2"
+        case kVK_F3: return "F3"
+        case kVK_F4: return "F4"
+        case kVK_F5: return "F5"
+        case kVK_F6: return "F6"
+        case kVK_F7: return "F7"
+        case kVK_F8: return "F8"
+        case kVK_F9: return "F9"
+        case kVK_F10: return "F10"
+        case kVK_F11: return "F11"
+        case kVK_F12: return "F12"
+        case kVK_F13: return "F13"
+        case kVK_F14: return "F14"
+        case kVK_F15: return "F15"
+        case kVK_F16: return "F16"
+        case kVK_F17: return "F17"
+        case kVK_F18: return "F18"
+        case kVK_F19: return "F19"
+        case kVK_F20: return "F20"
+        case kVK_ANSI_Keypad0: return "Num0"
+        case kVK_ANSI_Keypad1: return "Num1"
+        case kVK_ANSI_Keypad2: return "Num2"
+        case kVK_ANSI_Keypad3: return "Num3"
+        case kVK_ANSI_Keypad4: return "Num4"
+        case kVK_ANSI_Keypad5: return "Num5"
+        case kVK_ANSI_Keypad6: return "Num6"
+        case kVK_ANSI_Keypad7: return "Num7"
+        case kVK_ANSI_Keypad8: return "Num8"
+        case kVK_ANSI_Keypad9: return "Num9"
+        case kVK_ANSI_KeypadDecimal: return "Num."
+        case kVK_ANSI_KeypadMultiply: return "Num*"
+        case kVK_ANSI_KeypadPlus: return "Num+"
+        case kVK_ANSI_KeypadDivide: return "Num/"
+        case kVK_ANSI_KeypadMinus: return "Num-"
+        case kVK_ANSI_KeypadEquals: return "Num="
+        case kVK_ANSI_KeypadClear: return "⌧"
+        default: return "Key(\(keyCode))"
+        }
+    }
+
+    public static func menuKeyEquivalent(for keyCode: UInt32) -> String {
+        if Int(keyCode) == kVK_Space {
+            return " "
+        }
+        let label = keyDisplayName(for: keyCode)
+        guard label.utf8.count == 1,
+              let scalar = label.unicodeScalars.first,
+              scalar.value >= 0x21 && scalar.value <= 0x7E else {
+            return ""
+        }
+        return label.lowercased()
     }
 }

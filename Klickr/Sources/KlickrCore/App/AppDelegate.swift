@@ -4,8 +4,27 @@ import Foundation
 import SwiftUI
 
 @MainActor
+public enum AccessibilityAnnouncer {
+    public static func announce(_ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let app = NSApp else { return }
+        let element: Any = app.mainWindow ?? (app as Any)
+        NSAccessibility.post(
+            element: element,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: trimmed,
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue
+            ]
+        )
+    }
+}
+
+@MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     public static weak var shared: AppDelegate?
+
+    public var isRecordingHotkey: Bool = false
 
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
@@ -96,8 +115,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         // 5. Start authoritative keystroke monitor.
         KeystrokeMonitor.shared.start()
 
-        // 6. Register global mute hotkey (⌘⇧M).
-        registerGlobalMuteHotkey(enabled: settings.hotkeyEnabled)
+        // 6. Register dynamic global mute hotkey.
+        registerGlobalMuteHotkey(
+            enabled: settings.hotkeyEnabled,
+            keyCode: settings.hotkeyKeyCode,
+            modifiers: settings.hotkeyModifiers
+        )
 
         // 7. Set up dynamic menu bar item and popover.
         setupStatusBar()
@@ -132,6 +155,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         AccelerometerReader.shared.stop()
         AudioActivityMonitor.shared.stop()
         GlobalHotkey.shared.unregister()
+        PackLibrary.shared.commitPendingRemoval()
     }
 
     private static let interactiveAccessibilityRoles: Set<NSAccessibility.Role> = [
@@ -232,7 +256,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         eventTimestamp: TimeInterval,
         hasCommandOrControl: Bool
     ) -> Bool {
-        guard let popover,
+        guard !isRecordingHotkey,
+              let popover,
               let popoverWindow = popover.contentViewController?.view.window,
               popoverWindow.windowNumber == windowNumber else {
             return false
@@ -332,22 +357,58 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
             }
             .store(in: &cancellables)
 
-        settings.$hotkeyEnabled
-            .dropFirst()
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] enabled in
-                self?.registerGlobalMuteHotkey(enabled: enabled)
-            }
-            .store(in: &cancellables)
+        Publishers.CombineLatest3(
+            settings.$hotkeyEnabled,
+            settings.$hotkeyKeyCode,
+            settings.$hotkeyModifiers
+        )
+        .removeDuplicates { lhs, rhs in
+            lhs.0 == rhs.0 && lhs.1 == rhs.1 && lhs.2 == rhs.2
+        }
+        .dropFirst()
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] enabled, keyCode, modifiers in
+            self?.registerGlobalMuteHotkey(enabled: enabled, keyCode: keyCode, modifiers: modifiers)
+        }
+        .store(in: &cancellables)
+
+        Publishers.CombineLatest(
+            AudioActivityMonitor.shared.$isMicrophoneInUse,
+            settings.$autoMuteOnMic
+        )
+        .map { micInUse, autoMute in micInUse && autoMute }
+        .removeDuplicates()
+        .dropFirst()
+        .receive(on: DispatchQueue.main)
+        .sink { isMicAutoMuted in
+            guard AppSettings.shared.isEnabled else { return }
+            let message = isMicAutoMuted
+                ? "Klickr auto-muted while microphone is active"
+                : "Microphone inactive, Klickr keyboard sounds resumed"
+            AccessibilityAnnouncer.announce(message)
+        }
+        .store(in: &cancellables)
     }
 
-    private func registerGlobalMuteHotkey(enabled: Bool) {
-        GlobalHotkey.shared.registerMuteToggle(enabled: enabled) {
+    private func registerGlobalMuteHotkey(enabled: Bool, keyCode: UInt32, modifiers: UInt32) {
+        GlobalHotkey.shared.register(
+            keyCode: keyCode,
+            modifiers: modifiers,
+            enabled: enabled
+        ) {
             Task { @MainActor in
-                AppSettings.shared.isEnabled.toggle()
+                AppDelegate.toggleMuteFromHotkey()
             }
         }
+    }
+
+    public static func toggleMuteFromHotkey() {
+        let nextEnabled = !AppSettings.shared.isEnabled
+        AppSettings.shared.isEnabled = nextEnabled
+        let message = nextEnabled
+            ? "Klickr keyboard sounds enabled"
+            : "Klickr keyboard sounds muted"
+        AccessibilityAnnouncer.announce(message)
     }
 
     private func updateStatusItemAppearance() {
@@ -414,9 +475,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
 
         menu.addItem(.separator())
 
-        let toggleTitle = AppSettings.shared.isEnabled ? "Mute Sounds" : "Resume Sounds"
-        let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleMuteFromMenu), keyEquivalent: "m")
-        toggleItem.keyEquivalentModifierMask = [.command, .shift]
+        let settings = AppSettings.shared
+        let toggleTitle = settings.isEnabled ? "Mute Sounds" : "Resume Sounds"
+        let keyEquiv = settings.hotkeyEnabled ? AppSettings.menuKeyEquivalent(for: settings.hotkeyKeyCode) : ""
+        let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleMuteFromMenu), keyEquivalent: keyEquiv)
+        if settings.hotkeyEnabled && !keyEquiv.isEmpty {
+            toggleItem.keyEquivalentModifierMask = AppSettings.cocoaModifierFlags(from: settings.hotkeyModifiers)
+        } else {
+            toggleItem.keyEquivalentModifierMask = []
+        }
         toggleItem.target = self
         menu.addItem(toggleItem)
 

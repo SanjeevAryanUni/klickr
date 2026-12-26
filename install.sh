@@ -16,19 +16,19 @@ LINUX_STAGING_PACKS=""
 
 usage() {
     cat <<'EOF'
-Klickr installer for macOS (Apple Silicon) and Linux (x86_64).
+Klickr installer for macOS (Universal: Apple Silicon & Intel) and Linux (x86_64 & aarch64).
 
 Usage:
   install.sh [--version <tag>] [--uninstall] [-h|--help]
 
 Options:
-  --version <tag>   Install a specific release tag (e.g., v2.1.0 or 2.1.0).
+  --version <tag>   Install a specific release tag (e.g., v2.2.0 or 2.2.0).
   --uninstall       Remove Klickr from this system (keeps Linux user config).
   -h, --help        Show this help message.
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --version v2.1.0
+  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.2.0/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --version v2.2.0
   curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --uninstall
 EOF
 }
@@ -83,7 +83,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --version)
             if [[ $# -lt 2 || -z "${2:-}" ]]; then
-                echo "Error: --version requires a value (e.g., v2.0.0)." >&2
+                echo "Error: --version requires a value (e.g., v2.2.0)." >&2
                 exit 1
             fi
             RAW_VERSION="$2"
@@ -92,7 +92,7 @@ while [[ $# -gt 0 ]]; do
         --version=*)
             RAW_VERSION="${1#--version=}"
             if [[ -z "$RAW_VERSION" ]]; then
-                echo "Error: --version requires a value (e.g., v2.0.0)." >&2
+                echo "Error: --version requires a value (e.g., v2.2.0)." >&2
                 exit 1
             fi
             shift
@@ -112,7 +112,7 @@ done
 validate_version() {
     local v="$1"
     if [[ ! "$v" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
-        echo "Error: Invalid version tag '$v'. Expected format like v2.0.0 or 2.0.0-rc.1." >&2
+        echo "Error: Invalid version tag '$v'. Expected format like v2.2.0 or 2.2.0-rc.1." >&2
         exit 1
     fi
 }
@@ -151,6 +151,23 @@ compute_sha256() {
         echo "Error: Neither shasum nor sha256sum is available for SHA-256 verification." >&2
         exit 1
     fi
+}
+
+has_checksum_entry() {
+    local sums_file="$1"
+    local target_name="$2"
+    awk -v name="$target_name" '
+        NF >= 2 {
+            file = $2
+            sub(/^\*/, "", file)
+            sub(/^\.\//, "", file)
+            if (file == name) {
+                found = 1
+                exit
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$sums_file"
 }
 
 verify_checksum() {
@@ -231,12 +248,15 @@ uninstall_macos() {
 install_macos() {
     local arch
     arch="$(uname -m)"
-    if [[ "$arch" != "arm64" ]]; then
-        echo "Warning: Detected architecture '${arch}'. Prebuilt macOS releases target Apple Silicon (arm64)." >&2
-        echo "On Intel Macs, build from source instead:" >&2
-        echo "  git clone https://github.com/${REPO}.git && cd klickr && ./scripts/build_app.sh --install" >&2
-        exit 1
-    fi
+    case "$arch" in
+        arm64|x86_64) ;;
+        *)
+            echo "Warning: Detected unsupported macOS architecture '${arch}'." >&2
+            echo "Build from source instead:" >&2
+            echo "  git clone https://github.com/${REPO}.git && cd klickr && ./scripts/build_app.sh --install" >&2
+            exit 1
+            ;;
+    esac
 
     if ! command -v ditto >/dev/null 2>&1; then
         echo "Error: 'ditto' is required on macOS." >&2
@@ -247,12 +267,29 @@ install_macos() {
         exit 1
     fi
 
-    local asset="Klickr-macOS-arm64.zip"
     local dest_app="/Applications/Klickr.app"
     TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/klickr-install.XXXXXX")"
 
-    echo "Downloading ${asset} (${VERSION_TAG:-latest})..."
+    echo "Fetching release manifest (${VERSION_TAG:-latest})..."
     fetch_file "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
+
+    local asset=""
+    if has_checksum_entry "${TMP_DIR}/SHA256SUMS.txt" "Klickr-macOS-universal.zip"; then
+        asset="Klickr-macOS-universal.zip"
+    elif has_checksum_entry "${TMP_DIR}/SHA256SUMS.txt" "Klickr-macOS-arm64.zip"; then
+        if [[ "$arch" != "arm64" ]]; then
+            echo "Warning: Release ${VERSION_TAG:-latest} only ships Apple Silicon (arm64) prebuilt binaries." >&2
+            echo "Install v2.2.0 or later for Universal (Intel + Apple Silicon) binaries, or build from source:" >&2
+            echo "  git clone https://github.com/${REPO}.git && cd klickr && ./scripts/build_app.sh --install" >&2
+            exit 1
+        fi
+        asset="Klickr-macOS-arm64.zip"
+    else
+        echo "Error: No macOS release archive found in SHA256SUMS.txt for ${VERSION_TAG:-latest}." >&2
+        exit 1
+    fi
+
+    echo "Downloading ${asset} (${VERSION_TAG:-latest})..."
     fetch_file "${BASE_URL}/${asset}" "${TMP_DIR}/${asset}"
 
     verify_checksum "${TMP_DIR}/SHA256SUMS.txt" "$asset" "${TMP_DIR}/${asset}"
@@ -305,10 +342,10 @@ install_macos() {
 Next steps (first-time setup & upgrade note):
   1. Open System Settings -> Privacy & Security -> Accessibility and enable Klickr.
   2. Open System Settings -> Privacy & Security -> Input Monitoring and enable Klickr.
-  3. Note: GitHub Release builds are ad-hoc signed, so upgrading replaces the
-     code signature and requires re-enabling (or removing & re-adding) Klickr
-     in Accessibility & Input Monitoring, then choosing Quit & Reopen.
-  4. Toggle mute anytime with Cmd+Shift+M.
+  3. Note: Ad-hoc signed GitHub Release builds replace the code signature on
+     upgrade, which requires re-enabling (or removing & re-adding) Klickr in
+     Accessibility & Input Monitoring, then choosing Quit & Reopen.
+  4. Toggle mute anytime with Cmd+Shift+M (or configure a custom hotkey in Rules).
 EOF
 }
 
@@ -350,20 +387,29 @@ uninstall_linux() {
 
 install_linux() {
     local arch
+    local rpm_arch
     arch="$(uname -m)"
-    if [[ "$arch" != "x86_64" ]]; then
-        echo "Warning: Detected architecture '${arch}'. Prebuilt Linux releases target x86_64." >&2
-        echo "Build from source instead:" >&2
-        echo "  git clone https://github.com/${REPO}.git && cd klickr && cargo build --release --manifest-path KlickrLinux/Cargo.toml" >&2
-        exit 1
-    fi
+    case "$arch" in
+        x86_64)
+            rpm_arch="x86_64"
+            ;;
+        aarch64|arm64)
+            rpm_arch="aarch64"
+            ;;
+        *)
+            echo "Warning: Detected architecture '${arch}'. Prebuilt Linux releases target x86_64 and aarch64." >&2
+            echo "Build from source instead:" >&2
+            echo "  git clone https://github.com/${REPO}.git && cd klickr && cargo build --release --manifest-path KlickrLinux/Cargo.toml" >&2
+            exit 1
+            ;;
+    esac
 
     if [[ -z "${HOME:-}" ]]; then
         echo "Error: HOME environment variable is not set." >&2
         exit 1
     fi
 
-    local asset="klickr-linux-x86_64.tar.gz"
+    local asset="klickr-linux-${rpm_arch}.tar.gz"
     TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/klickr-install.XXXXXX")"
 
     echo "Downloading ${asset} (${VERSION_TAG:-latest})..."
@@ -450,7 +496,7 @@ install_linux() {
     rm -rf "$backup_packs"
     LINUX_ROLLBACK_ACTIVE=false
 
-    echo "Installed user binary to ${dest_bin} (via curl | bash)."
+    echo "Installed user binary to ${dest_bin}."
     echo "Installed sound packs to ${dest_packs}."
 
     if [[ "$LINUX_SERVICE_WAS_ACTIVE" == true ]]; then
@@ -489,17 +535,18 @@ install_linux() {
 
     echo "Next steps:"
     echo "  klickr --doctor            # Check audio, sound packs, and input permissions"
+    echo "  klickr --status            # Show active config, pack, and service status"
     echo "  klickr --test              # Play a preview key click"
     echo "  klickr --install-service   # Enable auto-start via systemd user service"
 
     if command -v dnf >/dev/null 2>&1 || [[ -f /etc/fedora-release ]]; then
         local rpm_name
-        rpm_name="$(awk '
+        rpm_name="$(awk -v arch="$rpm_arch" '
             NF >= 2 {
                 file = $2
                 sub(/^\*/, "", file)
                 sub(/^\.\//, "", file)
-                if (file ~ /^klickr-[0-9]+\.[0-9]+\.[0-9]+([.~-][0-9A-Za-z.]+)?-1\.x86_64\.rpm$/) {
+                if (file ~ ("^klickr-[0-9]+\\.[0-9]+\\.[0-9]+([.~-][0-9A-Za-z.]+)?-1\\." arch "\\.rpm$")) {
                     print file
                     exit
                 }

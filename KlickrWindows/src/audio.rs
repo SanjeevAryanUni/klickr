@@ -10,6 +10,8 @@ use klickr::dsp::Mixer;
 
 use crate::state::AppState;
 
+const DEVICE_WATCH_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Owns the WASAPI shared-mode output stream on a dedicated supervisor thread.
 /// Automatically rebuilds the stream with bounded backoff when the default output
 /// device errors or disconnects (e.g., Bluetooth headset plug/unplug).
@@ -74,34 +76,55 @@ fn supervisor_loop(
             }
         }
 
-        let stream = match build_default_stream(Arc::clone(&state), Arc::clone(&rebuild_signal)) {
-            Ok((stream, device_name)) => {
-                backoff = Duration::from_millis(500);
-                state.set_audio_device_name(device_name);
-                state.set_audio_error(None);
-                stream
-            }
-            Err(err) => {
-                state.set_audio_device_name(None);
-                state.set_audio_error(Some(err));
-                wait_for_signal_or_timeout(&stop_flag, &rebuild_signal, backoff);
-                backoff = (backoff * 2).min(Duration::from_secs(5));
-                continue;
-            }
-        };
+        let (stream, active_device_name) =
+            match build_default_stream(Arc::clone(&state), Arc::clone(&rebuild_signal)) {
+                Ok((stream, device_name)) => {
+                    backoff = Duration::from_millis(500);
+                    state.set_audio_device_name(device_name.clone());
+                    state.set_audio_error(None);
+                    (stream, device_name)
+                }
+                Err(err) => {
+                    state.set_audio_device_name(None);
+                    state.set_audio_error(Some(err));
+                    wait_for_signal_or_timeout(&stop_flag, &rebuild_signal, backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                    continue;
+                }
+            };
 
-        // Block with zero CPU until either stop_flag or a stream error signals rebuild.
+        // Wait with ~0% CPU until stop_flag, stream error, or 2s default output device switch.
         let (lock, cvar) = &*rebuild_signal;
         let Ok(mut guard) = lock.lock() else {
             break;
         };
         while !*guard && !stop_flag.load(Ordering::Acquire) {
-            guard = match cvar.wait(guard) {
-                Ok(g) => g,
+            let (next_guard, wait_res) = match cvar.wait_timeout(guard, DEVICE_WATCH_INTERVAL) {
+                Ok(pair) => pair,
                 Err(_) => return,
             };
+            guard = next_guard;
+            if *guard || stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            if wait_res.timed_out() {
+                drop(guard);
+                let changed = device_name_changed(
+                    active_device_name.as_deref(),
+                    current_default_output_device_name().as_deref(),
+                );
+                guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if changed {
+                    *guard = true;
+                    break;
+                }
+            }
         }
         *guard = false;
+        drop(guard);
         drop(stream);
 
         if !stop_flag.load(Ordering::Acquire) {
@@ -109,6 +132,16 @@ fn supervisor_loop(
             wait_for_signal_or_timeout(&stop_flag, &rebuild_signal, Duration::from_millis(300));
         }
     }
+}
+
+fn current_default_output_device_name() -> Option<String> {
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.name().ok())
+}
+
+fn device_name_changed(active: Option<&str>, current: Option<&str>) -> bool {
+    active != current
 }
 
 fn wait_for_signal_or_timeout(
@@ -276,5 +309,20 @@ mod tests {
             (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
         });
         assert!(out.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn device_name_changed_detects_endpoint_switches() {
+        assert!(!device_name_changed(
+            Some("Speakers (Realtek)"),
+            Some("Speakers (Realtek)")
+        ));
+        assert!(!device_name_changed(None, None));
+        assert!(device_name_changed(
+            Some("Speakers (Realtek)"),
+            Some("Headphones (Sony WH-1000XM5)")
+        ));
+        assert!(device_name_changed(Some("Speakers (Realtek)"), None));
+        assert!(device_name_changed(None, Some("Headphones (USB)")));
     }
 }

@@ -29,6 +29,7 @@ pub fn running_apps() -> Vec<RunningApp> {
     };
 
     unsafe {
+        // SAFETY: `enum_window_proc` reads `ctx` synchronously on this thread for the duration of `EnumWindows`.
         EnumWindows(Some(enum_window_proc), &mut ctx as *mut EnumContext as LPARAM);
     }
 
@@ -67,6 +68,7 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
+    // SAFETY: `lparam` points to the live `EnumContext` stack local in `running_apps`.
     let ctx = &mut *(lparam as *mut EnumContext);
     if pid == 0 || pid == ctx.self_pid {
         return 1;
@@ -87,7 +89,9 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     1
 }
 
-fn query_process_basename(pid: u32) -> Option<String> {
+/// Queries the executable basename (e.g. `"discord.exe"`) for `pid` without requiring full access.
+pub(crate) fn query_process_basename(pid: u32) -> Option<String> {
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` returns null or an owned process handle.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return None;
@@ -95,6 +99,7 @@ fn query_process_basename(pid: u32) -> Option<String> {
 
     let mut buf = vec![0u16; 1024];
     let mut len = buf.len() as u32;
+    // SAFETY: `handle` is valid and `buf` has capacity `len` UTF-16 code units; `CloseHandle` frees `handle`.
     let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
     unsafe {
         CloseHandle(handle);

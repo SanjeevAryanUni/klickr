@@ -84,12 +84,17 @@ public struct RingBuffer<Element: Sendable>: Sendable {
     }
 }
 
-/// Tilt-safe gravity baseline tracker using a 20-sample adaptive warm-up followed by a low-pass filter.
+/// Tilt-safe gravity baseline tracker using a 20-sample adaptive warm-up followed by a dt-normalized low-pass filter.
 public struct GravityBaselineTracker: Sendable {
     public static let warmupSampleCount = 20
+    public static let nominalSampleRateHz: Double = 796.0
+    public static let nominalDt: TimeInterval = 1.0 / nominalSampleRateHz
     public static let steadyAlpha = 0.05
+    /// Time constant tau calibrated so `1.0 - exp(-nominalDt / tau) == steadyAlpha` at ~796 Hz.
+    public static let filterTau: TimeInterval = -nominalDt / log(1.0 - steadyAlpha)
 
     private var sampleCount: Int = 0
+    private var lastTimestamp: TimeInterval?
     private var baselineX: Double = 0.0
     private var baselineY: Double = 0.0
     private var baselineZ: Double = 0.0
@@ -98,12 +103,20 @@ public struct GravityBaselineTracker: Sendable {
 
     public mutating func reset() {
         sampleCount = 0
+        lastTimestamp = nil
         baselineX = 0.0
         baselineY = 0.0
         baselineZ = 0.0
     }
 
-    public mutating func update(x: Double, y: Double, z: Double) -> Double {
+    public static func normalizedSteadyAlpha(dt: TimeInterval) -> Double {
+        guard dt.isFinite, dt > 0 else { return steadyAlpha }
+        let clampedDt = min(dt, 1.0)
+        let alpha = 1.0 - exp(-clampedDt / filterTau)
+        return min(max(alpha, 0.0001), 1.0)
+    }
+
+    public mutating func update(x: Double, y: Double, z: Double, timestamp: TimeInterval? = nil) -> Double {
         sampleCount += 1
 
         if sampleCount == 1 {
@@ -111,7 +124,18 @@ public struct GravityBaselineTracker: Sendable {
             baselineX = x
             baselineY = y
             baselineZ = z
+            lastTimestamp = timestamp
             return 0.0
+        }
+
+        let effectiveDt: TimeInterval
+        if let ts = timestamp, let prev = lastTimestamp, ts >= prev {
+            effectiveDt = ts - prev
+        } else {
+            effectiveDt = Self.nominalDt
+        }
+        if let ts = timestamp {
+            lastTimestamp = ts
         }
 
         let dx = x - baselineX
@@ -119,11 +143,12 @@ public struct GravityBaselineTracker: Sendable {
         let dz = z - baselineZ
         let deltaMagnitude = (dx * dx + dy * dy + dz * dz).squareRoot()
 
+        let steady = Self.normalizedSteadyAlpha(dt: effectiveDt)
         let alpha: Double
         if sampleCount <= Self.warmupSampleCount {
-            alpha = max(Self.steadyAlpha, 1.0 / Double(sampleCount))
+            alpha = max(steady, 1.0 / Double(sampleCount))
         } else {
-            alpha = Self.steadyAlpha
+            alpha = steady
         }
 
         baselineX = (1.0 - alpha) * baselineX + alpha * x
@@ -148,7 +173,14 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
     public static let maxPlausibleG = 20.0
     public static let activeFreshnessSeconds: TimeInterval = 1.0
     public static let noSampleTimeoutSeconds: TimeInterval = 2.5
+    public static let maxStallRestartAttempts = 1
     private static let uiPublishIntervalSeconds: TimeInterval = 0.08 // ~12.5 Hz
+
+    public enum WatchdogAction: Equatable, Sendable {
+        case none
+        case restartAfterStall(attempt: Int, backoffSeconds: TimeInterval)
+        case markUnavailable
+    }
 
     @Published public private(set) var status: SensorStatus = .initializing
     @Published public private(set) var latestDeltaG: Double = 0.0
@@ -171,6 +203,8 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
     private var sensorRunLoop: CFRunLoop?
     private var hidDevice: IOHIDDevice?
     private var watchdogSource: DispatchSourceTimer?
+    private var stallRestartWorkItem: DispatchWorkItem?
+    private var stallRestartAttempts: Int = 0
     private var wakeObserver: NSObjectProtocol?
     private var isRunning = false
     private var sensorGeneration: UInt64 = 0
@@ -237,10 +271,19 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
     }
 
     public func start() {
+        startInternal(resetRestartAttempts: true)
+    }
+
+    private func startInternal(resetRestartAttempts: Bool) {
         lifecycleLock.lock()
         guard !isRunning else {
             lifecycleLock.unlock()
             return
+        }
+        stallRestartWorkItem?.cancel()
+        stallRestartWorkItem = nil
+        if resetRestartAttempts {
+            stallRestartAttempts = 0
         }
         isRunning = true
         sensorGeneration &+= 1
@@ -285,12 +328,17 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
         stopWithStatus(.unavailable(reason: "Sensor stopped"))
     }
 
-    private func stopWithStatus(_ reasonStatus: SensorStatus) {
+    private func stopWithStatus(_ reasonStatus: SensorStatus, resetRestartAttempts: Bool = true) {
         lifecycleLock.lock()
         isRunning = false
         sensorGeneration &+= 1
+        if resetRestartAttempts {
+            stallRestartAttempts = 0
+        }
         let timer = watchdogSource
         watchdogSource = nil
+        let restartItem = stallRestartWorkItem
+        stallRestartWorkItem = nil
         let runLoop = sensorRunLoop
         sensorRunLoop = nil
         sensorThread = nil
@@ -298,6 +346,7 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
         lifecycleLock.unlock()
 
         timer?.cancel()
+        restartItem?.cancel()
 
         if let runLoop = runLoop {
             CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
@@ -330,7 +379,7 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
 
     public func getPeakImpact(
         near timestamp: TimeInterval,
-        lookbackSeconds: TimeInterval = 0.025,
+        lookbackSeconds: TimeInterval = 0.012,
         lookaheadSeconds: TimeInterval = 0.005
     ) -> Double {
         let lowerBound = timestamp - max(0, lookbackSeconds)
@@ -615,9 +664,10 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
 
         var statusToPublish: SensorStatus?
         var deltaToPublish: Double?
+        var resetStallBudget = false
 
         stateLock.lock()
-        let deltaMagnitude = gravityTracker.update(x: parsed.x, y: parsed.y, z: parsed.z)
+        let deltaMagnitude = gravityTracker.update(x: parsed.x, y: parsed.y, z: parsed.z, timestamp: now)
         let sample = AccelerationSample(
             timestamp: now,
             x: parsed.x,
@@ -639,6 +689,7 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
                 observedSampleRateHz = measuredHz
                 windowStartTimestamp = now
                 windowSampleCount = 0
+                resetStallBudget = true
 
                 let nextStatus = SensorStatus.active(sampleRateHz: measuredHz)
                 if nextStatus != currentStatus {
@@ -665,6 +716,14 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
             }
         }
         stateLock.unlock()
+
+        if resetStallBudget {
+            lifecycleLock.lock()
+            if stallRestartAttempts != 0 {
+                stallRestartAttempts = 0
+            }
+            lifecycleLock.unlock()
+        }
 
         if let nextStatus = statusToPublish {
             publishStatus(nextStatus)
@@ -706,9 +765,39 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
         timer?.cancel()
     }
 
+    public static func evaluateWatchdogHealth(
+        lastSampleTimestamp: TimeInterval,
+        startedAt: TimeInterval,
+        now: TimeInterval,
+        currentStatus: SensorStatus,
+        stallRestartAttempts: Int
+    ) -> WatchdogAction {
+        if lastSampleTimestamp == 0.0 {
+            if now - startedAt >= noSampleTimeoutSeconds {
+                if case .initializing = currentStatus {
+                    return .markUnavailable
+                }
+            }
+            return .none
+        }
+
+        if now - lastSampleTimestamp >= noSampleTimeoutSeconds {
+            if stallRestartAttempts < maxStallRestartAttempts {
+                let nextAttempt = stallRestartAttempts + 1
+                let backoff = min(4.0, Double(1 << (nextAttempt - 1)))
+                return .restartAfterStall(attempt: nextAttempt, backoffSeconds: backoff)
+            }
+            if case .active = currentStatus {
+                return .markUnavailable
+            }
+        }
+        return .none
+    }
+
     private func checkSensorHealth(startedAt: TimeInterval, generation: UInt64) {
         lifecycleLock.lock()
         let isCurrent = isRunning && sensorGeneration == generation
+        let attempts = stallRestartAttempts
         lifecycleLock.unlock()
         guard isCurrent else { return }
 
@@ -718,17 +807,47 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
         let statusSnapshot = currentStatus
         stateLock.unlock()
 
-        if lastTs == 0.0 {
-            if now - startedAt >= Self.noSampleTimeoutSeconds {
-                if case .initializing = statusSnapshot {
-                    setStatusIfChanged(.unavailable(reason: "No accelerometer samples detected"))
-                }
+        let action = Self.evaluateWatchdogHealth(
+            lastSampleTimestamp: lastTs,
+            startedAt: startedAt,
+            now: now,
+            currentStatus: statusSnapshot,
+            stallRestartAttempts: attempts
+        )
+
+        switch action {
+        case .none:
+            break
+        case .markUnavailable:
+            setStatusIfChanged(.unavailable(reason: "No accelerometer samples detected"))
+            publishDeltaG(0.0)
+        case .restartAfterStall(let attempt, let backoffSeconds):
+            let snap = AppSettings.shared.snapshot()
+            guard snap.isEnabled && snap.velocityMode == .accelerometer else { return }
+            stopWithStatus(.initializing, resetRestartAttempts: false)
+
+            lifecycleLock.lock()
+            let restartGen = sensorGeneration
+            stallRestartAttempts = attempt
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.lifecycleLock.lock()
+                let stillPending = self.sensorGeneration == restartGen && !self.isRunning
+                self.stallRestartWorkItem = nil
+                self.lifecycleLock.unlock()
+                guard stillPending else { return }
+                let latest = AppSettings.shared.snapshot()
+                guard latest.isEnabled && latest.velocityMode == .accelerometer else { return }
+                self.startInternal(resetRestartAttempts: false)
             }
-        } else if now - lastTs >= Self.noSampleTimeoutSeconds {
-            if case .active = statusSnapshot {
-                setStatusIfChanged(.unavailable(reason: "No accelerometer samples detected"))
-                publishDeltaG(0.0)
-            }
+            stallRestartWorkItem?.cancel()
+            stallRestartWorkItem = workItem
+            lifecycleLock.unlock()
+
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + backoffSeconds,
+                execute: workItem
+            )
         }
     }
 

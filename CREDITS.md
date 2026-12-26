@@ -11,7 +11,7 @@ python3 scripts/build_soundpacks.py --verify-only
 
 ---
 
-## Included Sound Packs (14 total — 2.74 MB, 190 WAV files)
+## Included Sound Packs (14 total) — 2.74 MiB (2.87 MB decimal, 190 WAV files)
 
 Audio format across all files: **44,100 Hz, 2-channel stereo, 16-bit little-endian PCM WAV**, DC-removed, onset-trimmed (`0.09 ms` max lead silence), tail-trimmed with adaptive cosine fade-outs (up to `8 ms`), peak ceiling **`-2.5 dBFS`**, RMS-balanced (`press` alpha `-27.1` to `-25.5 dBFS`, `release` alpha `-30.5 dBFS`), and **0 clipped samples**.
 

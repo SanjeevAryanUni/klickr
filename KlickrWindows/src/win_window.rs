@@ -53,6 +53,7 @@ pub fn apply_win11_style(hwnd: isize, dark: bool) {
         return;
     }
     let raw_hwnd = hwnd as HWND;
+    // SAFETY: `raw_hwnd` is a non-zero Win32 window handle and pointers reference initialized stack values of matching byte size.
     unsafe {
         let dark_val: BOOL = if dark { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
@@ -68,40 +69,6 @@ pub fn apply_win11_style(hwnd: isize, dark: bool) {
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
             std::ptr::addr_of!(corner_pref).cast::<c_void>(),
             std::mem::size_of_val(&corner_pref) as u32,
-        );
-    }
-}
-
-/// Positions `hwnd` near the tray icon using physical pixel dimensions `(width_px, height_px)`
-/// without altering visibility or stealing focus.
-pub fn position_near_tray(hwnd: isize, tray_hwnd: usize, width_px: i32, height_px: i32) {
-    if hwnd == 0 {
-        return;
-    }
-    let raw_hwnd = hwnd as HWND;
-    let (work, monitor, anchor_rect, cursor) = query_anchor_geometry(tray_hwnd);
-    let dpi = window_dpi_or_default(raw_hwnd);
-    let gap = scale_px(8.0, dpi);
-    let margin = scale_px(8.0, dpi);
-    let (x, y) = compute_popover_position(
-        work,
-        monitor,
-        anchor_rect,
-        cursor,
-        width_px.max(1),
-        height_px.max(1),
-        gap,
-        margin,
-    );
-    unsafe {
-        SetWindowPos(
-            raw_hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            width_px.max(1),
-            height_px.max(1),
-            SWP_NOACTIVATE,
         );
     }
 }
@@ -123,6 +90,7 @@ pub fn show_popover(hwnd: isize, tray_hwnd: usize, logical_w: f32, logical_h: f3
             y: (r.top + r.bottom) / 2,
         })
         .unwrap_or(cursor);
+    // SAFETY: `raw_hwnd` is the active `eframe` popover HWND on the UI thread.
     unsafe {
         SetWindowPos(
             raw_hwnd,
@@ -143,6 +111,7 @@ pub fn show_popover(hwnd: isize, tray_hwnd: usize, logical_w: f32, logical_h: f3
     let (x, y) =
         compute_popover_position(work, monitor, anchor_rect, cursor, w, h, gap, margin);
 
+    // SAFETY: `raw_hwnd` is the active `eframe` popover HWND and `(x, y, w, h)` are clamped to monitor work area.
     unsafe {
         SetWindowPos(raw_hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
         ShowWindow(raw_hwnd, SW_SHOW);
@@ -170,6 +139,7 @@ pub fn prepare_show_async(hwnd: isize, tray_hwnd: usize, logical_w: f32, logical
     let (x, y) =
         compute_popover_position(work, monitor, anchor_rect, cursor, w, h, gap, margin);
 
+    // SAFETY: `SWP_ASYNCWINDOWPOS` posts the resize/move safely across threads without blocking the tray loop.
     unsafe {
         SetWindowPos(
             raw_hwnd,
@@ -188,6 +158,7 @@ pub fn hide_popover(hwnd: isize) {
         return;
     }
     LAST_HIDE_MS.store(monotonic_ms().max(1), Ordering::Release);
+    // SAFETY: `hwnd` is a non-zero Win32 window handle owned by this process.
     unsafe {
         ShowWindow(hwnd as HWND, SW_HIDE);
     }

@@ -20,7 +20,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Verify Cargo versions and tag consistency
+      - name: Verify Cargo, script defaults, and tag version consistency
         id: check
         env:
           REF_TYPE: ${{ github.ref_type }}
@@ -28,10 +28,20 @@ jobs:
         run: |
           WIN_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' KlickrWindows/Cargo.toml)"
           LIN_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' KlickrLinux/Cargo.toml)"
+          APP_SH_VER="$(sed -nE 's/^APP_VERSION="\$\{APP_VERSION:-([^}]+)\}"/\1/p' scripts/build_app.sh | head -n1)"
+          RPM_SH_VER="$(sed -nE 's/^RAW_VERSION="\$\{VERSION:-([^}]+)\}"/\1/p' packaging/build_rpm.sh | head -n1)"
           echo "KlickrWindows/Cargo.toml version: ${WIN_VER}"
           echo "KlickrLinux/Cargo.toml version:   ${LIN_VER}"
-          if [[ "$WIN_VER" != "$LIN_VER" ]]; then
-            echo "::error::Cargo.toml versions differ (${WIN_VER} vs ${LIN_VER})."
+          echo "scripts/build_app.sh default:     ${APP_SH_VER}"
+          echo "packaging/build_rpm.sh default:   ${RPM_SH_VER}"
+
+          if [[ -z "$WIN_VER" || -z "$LIN_VER" || -z "$APP_SH_VER" || -z "$RPM_SH_VER" ]]; then
+            echo "::error::Failed to parse version from one or more release files."
+            exit 1
+          fi
+
+          if [[ "$WIN_VER" != "$LIN_VER" || "$WIN_VER" != "$APP_SH_VER" || "$WIN_VER" != "$RPM_SH_VER" ]]; then
+            echo "::error::Version defaults differ (${WIN_VER}, ${LIN_VER}, ${APP_SH_VER}, ${RPM_SH_VER})."
             exit 1
           fi
 
@@ -39,7 +49,7 @@ jobs:
             RAW_VERSION="${REF_NAME#v}"
             TAG_BASE="${RAW_VERSION%%-*}"
             if [[ "$WIN_VER" != "$RAW_VERSION" && "$WIN_VER" != "$TAG_BASE" ]]; then
-              echo "::error::Cargo.toml version (${WIN_VER}) does not match tag (${REF_NAME})."
+              echo "::error::Release defaults (${WIN_VER}) do not match tag (${REF_NAME})."
               exit 1
             fi
             if [[ "$RAW_VERSION" != "$TAG_BASE" && "$WIN_VER" != "$RAW_VERSION" ]]; then
@@ -72,23 +82,125 @@ jobs:
         working-directory: Klickr
         run: swift test
 
-      - name: Build and ad-hoc sign Klickr.app
+      - name: Build universal Klickr.app (arm64 + x86_64)
         env:
+          UNIVERSAL: "1"
           SIGN_IDENTITY: "-"
           APP_VERSION: ${{ needs.version-check.outputs.raw_version }}
         run: ./scripts/build_app.sh
 
-      - name: Verify app bundle signature
-        run: codesign --verify --deep --strict -vv Klickr.app
+      - name: Verify universal binary architectures and ad-hoc signature
+        run: |
+          file Klickr.app/Contents/MacOS/Klickr
+          ARCHS="$(lipo -archs Klickr.app/Contents/MacOS/Klickr)"
+          echo "Mach-O architectures: ${ARCHS}"
+          for expected_arch in arm64 x86_64; do
+            if [[ " $ARCHS " != *" $expected_arch "* ]]; then
+              echo "::error::Missing ${expected_arch} slice in universal binary."
+              exit 1
+            fi
+          done
+          codesign --verify --deep --strict -vv Klickr.app
 
-      - name: Package Klickr-macOS-arm64.zip
-        run: ditto -c -k --keepParent Klickr.app Klickr-macOS-arm64.zip
+      - name: Check optional Apple Developer ID secrets
+        id: signing
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+        run: |
+          if [[ -n "${APPLE_CERTIFICATE_P12}" && -n "${APPLE_NOTARY_KEY}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Upload macOS artifact
+      - name: Developer ID sign, notarize, and package DMG (opt-in)
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/klickr-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          P12_PATH="${RUNNER_TEMP}/klickr-dev-id.p12"
+          P8_PATH="${RUNNER_TEMP}/AuthKey.p8"
+
+          printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$P12_PATH"
+          if [[ "$APPLE_NOTARY_KEY" == *"-----BEGIN"* ]]; then
+            printf '%s\n' "$APPLE_NOTARY_KEY" > "$P8_PATH"
+          else
+            printf '%s' "$APPLE_NOTARY_KEY" | base64 --decode > "$P8_PATH"
+          fi
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          DEV_ID="${APPLE_SIGNING_IDENTITY:-}"
+          if [[ -z "$DEV_ID" ]]; then
+            DEV_ID="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk '/Developer ID Application:/ {print $2; exit}')"
+          fi
+          if [[ -z "$DEV_ID" ]]; then
+            echo "::error::No Developer ID Application signing identity found in imported certificate."
+            exit 1
+          fi
+
+          codesign --force --deep --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$DEV_ID" Klickr.app
+          codesign --verify --deep --strict -vv Klickr.app
+
+          ditto -c -k --keepParent Klickr.app Klickr-macOS-universal.zip
+          xcrun notarytool submit Klickr-macOS-universal.zip \
+            --key "$P8_PATH" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER_ID" \
+            --wait
+          xcrun stapler staple Klickr.app
+
+          DMG_STAGE="${RUNNER_TEMP}/dmg-stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          ditto Klickr.app "${DMG_STAGE}/Klickr.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create -volname "Klickr" -srcfolder "$DMG_STAGE" -ov -format UDZO Klickr-macOS-universal.dmg
+          codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$DEV_ID" Klickr-macOS-universal.dmg
+          xcrun notarytool submit Klickr-macOS-universal.dmg \
+            --key "$P8_PATH" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER_ID" \
+            --wait
+          xcrun stapler staple Klickr-macOS-universal.dmg
+
+      - name: Clean up temporary Apple signing credentials
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/klickr-dev-id.p12" "${RUNNER_TEMP}/AuthKey.p8"
+          if [[ -f "${RUNNER_TEMP}/klickr-signing.keychain-db" ]]; then
+            security delete-keychain "${RUNNER_TEMP}/klickr-signing.keychain-db" || true
+          fi
+
+      - name: Package Klickr-macOS-universal.zip
+        run: ditto -c -k --keepParent Klickr.app Klickr-macOS-universal.zip
+
+      - name: Upload macOS universal zip artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Klickr-macOS-arm64
-          path: Klickr-macOS-arm64.zip
+          name: Klickr-macOS-universal-zip
+          path: Klickr-macOS-universal.zip
+          if-no-files-found: error
+
+      - name: Upload notarized macOS DMG artifact (opt-in)
+        if: steps.signing.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Klickr-macOS-universal-dmg
+          path: Klickr-macOS-universal.dmg
           if-no-files-found: error
 
   build-windows:
@@ -107,9 +219,13 @@ jobs:
           workspaces: KlickrWindows
 
       - name: Run unit tests
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path KlickrWindows/Cargo.toml
 
       - name: Build release binary
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo build --release --manifest-path KlickrWindows/Cargo.toml
 
       - name: Package Klickr-Windows-x64.zip
@@ -152,9 +268,13 @@ jobs:
           workspaces: KlickrLinux
 
       - name: Run unit tests
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --manifest-path KlickrLinux/Cargo.toml
 
       - name: Build release binary
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo build --release --manifest-path KlickrLinux/Cargo.toml
 
       - name: Package klickr-linux-x86_64.tar.gz
@@ -167,7 +287,7 @@ jobs:
           cp KlickrLinux/README.md dist-linux/README.md
           tar -C dist-linux -czf klickr-linux-x86_64.tar.gz klickr SoundPacks CREDITS.md LICENSE README.md
 
-      - name: Build and verify RPM package
+      - name: Build and verify x86_64 RPM package
         env:
           RPM_VERSION: ${{ needs.version-check.outputs.rpm_version }}
           ASSET_VERSION: ${{ needs.version-check.outputs.asset_version }}
@@ -175,30 +295,103 @@ jobs:
           chmod +x packaging/build_rpm.sh
           ./packaging/build_rpm.sh \
             --version "$RPM_VERSION" \
+            --arch x86_64 \
             --bin KlickrLinux/target/release/klickr \
             --out-dir dist-rpm
           rpm -qpl "dist-rpm/klickr-${ASSET_VERSION}-1.x86_64.rpm"
 
-      - name: Upload Linux tarball artifact
+      - name: Upload Linux x86_64 tarball artifact
         uses: actions/upload-artifact@v4
         with:
           name: klickr-linux-x86_64
           path: klickr-linux-x86_64.tar.gz
           if-no-files-found: error
 
-      - name: Upload Linux RPM artifact
+      - name: Upload Linux x86_64 RPM artifact
         uses: actions/upload-artifact@v4
         with:
-          name: klickr-linux-rpm
+          name: klickr-linux-rpm-x86_64
           path: dist-rpm/klickr-*-1.x86_64.rpm
+          if-no-files-found: error
+
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    needs: [version-check]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config rpm
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: KlickrLinux
+
+      - name: Run unit tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path KlickrLinux/Cargo.toml
+
+      - name: Build release binary
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release --manifest-path KlickrLinux/Cargo.toml
+
+      - name: Package klickr-linux-aarch64.tar.gz
+        run: |
+          mkdir -p dist-linux
+          cp KlickrLinux/target/release/klickr dist-linux/klickr
+          chmod 0755 dist-linux/klickr
+          cp -a Klickr/Sources/KlickrCore/Resources/SoundPacks dist-linux/SoundPacks
+          cp CREDITS.md LICENSE dist-linux/
+          cp KlickrLinux/README.md dist-linux/README.md
+          tar -C dist-linux -czf klickr-linux-aarch64.tar.gz klickr SoundPacks CREDITS.md LICENSE README.md
+
+      - name: Build and verify aarch64 RPM package
+        env:
+          RPM_VERSION: ${{ needs.version-check.outputs.rpm_version }}
+          ASSET_VERSION: ${{ needs.version-check.outputs.asset_version }}
+        run: |
+          chmod +x packaging/build_rpm.sh
+          ./packaging/build_rpm.sh \
+            --version "$RPM_VERSION" \
+            --arch aarch64 \
+            --bin KlickrLinux/target/release/klickr \
+            --out-dir dist-rpm
+          rpm -qpl "dist-rpm/klickr-${ASSET_VERSION}-1.aarch64.rpm"
+
+      - name: Upload Linux aarch64 tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: klickr-linux-aarch64
+          path: klickr-linux-aarch64.tar.gz
+          if-no-files-found: error
+
+      - name: Upload Linux aarch64 RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: klickr-linux-rpm-arm64
+          path: dist-rpm/klickr-*-1.aarch64.rpm
           if-no-files-found: error
 
   publish-release:
     runs-on: ubuntu-24.04
-    needs: [build-macos, build-windows, build-linux]
+    needs: [version-check, build-macos, build-windows, build-linux, build-linux-arm64]
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -208,18 +401,62 @@ jobs:
       - name: Normalize pre-release RPM filenames and generate SHA256SUMS.txt
         run: |
           cd release-assets
-          for rpm_file in klickr-*-1.x86_64.rpm; do
+          shopt -s nullglob
+          for rpm_file in klickr-*-1.*.rpm; do
             if [[ "$rpm_file" == *"~"* ]]; then
               mv "$rpm_file" "${rpm_file//\~/.}"
             fi
           done
-          sha256sum \
-            Klickr-macOS-arm64.zip \
+
+          FILES=()
+          for candidate in \
+            Klickr-macOS-universal.zip \
+            Klickr-macOS-universal.dmg \
             Klickr-Windows-x64.zip \
             klickr-linux-x86_64.tar.gz \
+            klickr-linux-aarch64.tar.gz \
             klickr-*-1.x86_64.rpm \
-            > SHA256SUMS.txt
+            klickr-*-1.aarch64.rpm; do
+            if [[ -f "$candidate" ]]; then
+              FILES+=("$candidate")
+            fi
+          done
+
+          if [[ "${#FILES[@]}" -eq 0 ]]; then
+            echo "::error::No release assets found to checksum."
+            exit 1
+          fi
+
+          sha256sum "${FILES[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          RAW_VERSION: ${{ needs.version-check.outputs.raw_version }}
+        run: |
+          TARGET_VER="${RAW_VERSION#v}"
+          BASE_VER="${TARGET_VER%%-*}"
+          awk -v v1="$TARGET_VER" -v v2="$BASE_VER" '
+            /^## \[/ {
+              if (in_sec) exit
+              hdr = $0
+              sub(/^## \[/, "", hdr)
+              sub(/\].*$/, "", hdr)
+              sub(/^v/, "", hdr)
+              if (hdr == v1 || hdr == v2) {
+                in_sec = 1
+                next
+              }
+            }
+            in_sec { print }
+          ' CHANGELOG.md > release-notes.md
+
+          if [[ -s release-notes.md ]]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload combined release assets artifact
         uses: actions/upload-artifact@v4
@@ -228,14 +465,36 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
-      - name: Publish GitHub Release
+      - name: Attest build provenance (Sigstore)
         if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "release-assets/*"
+
+      - name: Publish GitHub Release (from CHANGELOG.md)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-notes.md
+          files: |
+            release-assets/Klickr-macOS-universal.*
+            release-assets/Klickr-Windows-x64.zip
+            release-assets/klickr-linux-x86_64.tar.gz
+            release-assets/klickr-linux-aarch64.tar.gz
+            release-assets/klickr-*-1.x86_64.rpm
+            release-assets/klickr-*-1.aarch64.rpm
+            release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (generated notes fallback)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            release-assets/Klickr-macOS-arm64.zip
+            release-assets/Klickr-macOS-universal.*
             release-assets/Klickr-Windows-x64.zip
             release-assets/klickr-linux-x86_64.tar.gz
+            release-assets/klickr-linux-aarch64.tar.gz
             release-assets/klickr-*-1.x86_64.rpm
+            release-assets/klickr-*-1.aarch64.rpm
             release-assets/SHA256SUMS.txt

@@ -11,7 +11,14 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
 
     private static let voiceCount = 16
     private static let maxBufferDurationSeconds: Double = 10.0
+    private static let minSupportedSampleRate: Double = 8_000
+    private static let maxSupportedSampleRate: Double = 192_000
+    private static let maxSupportedChannels: AVAudioChannelCount = 8
+    private static let maxSupportedFrames: AVAudioFramePosition = 2_880_000
     private static let masterHeadroomVolume: Float = 0.82 // ~-1.7 dB headroom before PeakLimiter
+    private static let previewPressGainScale: Float = 0.72
+    private static let previewReleaseGainScale: Float = 0.85
+    private static let previewReleaseDelaySeconds: TimeInterval = 0.09
     private static let maxReverbMix: Double = 0.25
     private static let maxPreviewCacheEntries = 8
     private static let restartCooldownSeconds: TimeInterval = 1.5
@@ -91,6 +98,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         let reverb: AVAudioUnitReverb
         let peakLimiter: AVAudioUnitEffect
         let previewPlayer: AVAudioPlayerNode
+        let previewReleasePlayer: AVAudioPlayerNode
         let voices: [Voice]
 
         private let lifecycleLock = NSLock()
@@ -107,6 +115,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             reverb: AVAudioUnitReverb,
             peakLimiter: AVAudioUnitEffect,
             previewPlayer: AVAudioPlayerNode,
+            previewReleasePlayer: AVAudioPlayerNode,
             voices: [Voice]
         ) {
             self.engine = engine
@@ -116,6 +125,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             self.reverb = reverb
             self.peakLimiter = peakLimiter
             self.previewPlayer = previewPlayer
+            self.previewReleasePlayer = previewReleasePlayer
             self.voices = voices
         }
 
@@ -240,10 +250,29 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
                 return false
             }
 
+            previewReleasePlayer.stop()
             previewPlayer.volume = max(0.0, min(1.0, volume))
             previewPlayer.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
             if !previewPlayer.isPlaying {
                 previewPlayer.play()
+            }
+            return true
+        }
+
+        /// Plays the delayed upstroke release sample for a pack preview without cutting off the press tail.
+        func playPreviewRelease(buffer: AVAudioPCMBuffer, volume: Float) -> Bool {
+            lifecycleLock.lock()
+            defer { lifecycleLock.unlock() }
+            guard !isTornDown, ready, engine.isRunning else { return false }
+            guard buffer.format.sampleRate == canonicalFormat.sampleRate,
+                  buffer.format.channelCount == canonicalFormat.channelCount else {
+                return false
+            }
+
+            previewReleasePlayer.volume = max(0.0, min(1.0, volume))
+            previewReleasePlayer.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+            if !previewReleasePlayer.isPlaying {
+                previewReleasePlayer.play()
             }
             return true
         }
@@ -259,6 +288,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             let observer = configObserver
             configObserver = nil
             previewPlayer.stop()
+            previewReleasePlayer.stop()
             resetVoiceStates()
             engine.stop()
             lifecycleLock.unlock()
@@ -313,15 +343,21 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private struct PreviewCacheKey: Hashable {
+    private struct PreviewCacheKey: Hashable, Sendable {
         let packId: String
         let sampleRate: Double
+    }
+
+    private struct PreviewCacheEntry {
+        let press: AVAudioPCMBuffer
+        let release: AVAudioPCMBuffer?
     }
 
     private final class ConversionInputState: @unchecked Sendable {
         var didProvideInput = false
     }
 
+    private let playbackQueue = DispatchQueue(label: "com.klickr.audio.playback", qos: .userInteractive)
     private let engineQueue = DispatchQueue(label: "com.klickr.audio.engine", qos: .userInteractive)
     private let loadQueue = DispatchQueue(label: "com.klickr.audio.loader", qos: .userInitiated)
 
@@ -335,8 +371,9 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
     private var previewGeneration: UInt64 = 0
     private var roundRobinState: [BufferKey: RoundRobinState] = [:]
     private var mixState = MixState()
-    private var previewCache: [PreviewCacheKey: AVAudioPCMBuffer] = [:]
+    private var previewCache: [PreviewCacheKey: PreviewCacheEntry] = [:]
     private var previewCacheOrder: [PreviewCacheKey] = []
+    private var pendingPreviewReleaseWorkItem: DispatchWorkItem?
     private var pendingConfigWorkItem: DispatchWorkItem?
     private var pendingRetryWorkItem: DispatchWorkItem?
     private var lastRestartAttemptTime: TimeInterval = 0
@@ -381,6 +418,8 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         stateLock.lock()
         let existingGraph = graph
         graph = nil
+        pendingPreviewReleaseWorkItem?.cancel()
+        pendingPreviewReleaseWorkItem = nil
         pendingConfigWorkItem?.cancel()
         pendingConfigWorkItem = nil
         pendingRetryWorkItem?.cancel()
@@ -478,6 +517,8 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         stateLock.lock()
         previewGeneration &+= 1
         let generation = previewGeneration
+        pendingPreviewReleaseWorkItem?.cancel()
+        pendingPreviewReleaseWorkItem = nil
         let activeGraph = graph
         stateLock.unlock()
 
@@ -497,8 +538,13 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         stateLock.unlock()
 
         if let cached {
-            if !activeGraph.playPreview(buffer: cached, volume: Float(max(0.0, min(1.0, settings.volume)))) {
+            let pressGain = Self.normalizedPreviewPressGain(volume: settings.volume)
+            if !activeGraph.playPreview(buffer: cached.press, volume: pressGain) {
                 scheduleEngineRestartIfNeeded(throttled: true)
+                return
+            }
+            if cached.release != nil {
+                schedulePreviewRelease(cacheKey: cacheKey, generation: generation, settings: settings)
             }
             return
         }
@@ -506,12 +552,16 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         loadQueue.async { [weak self] in
             guard let self else { return }
             guard let url = Self.previewURL(for: pack),
-                  let buffer = Self.loadAndConvertPCMBuffer(from: url, targetFormat: format) else {
+                  let pressBuffer = Self.loadAndConvertPCMBuffer(from: url, targetFormat: format) else {
                 return
             }
+            let releaseBuffer = Self.previewReleaseURL(for: pack).flatMap {
+                Self.loadAndConvertPCMBuffer(from: $0, targetFormat: format)
+            }
+            let entry = PreviewCacheEntry(press: pressBuffer, release: releaseBuffer)
 
             self.stateLock.lock()
-            self.previewCache[cacheKey] = buffer
+            self.previewCache[cacheKey] = entry
             self.touchPreviewCacheKeyLocked(cacheKey)
             while self.previewCacheOrder.count > Self.maxPreviewCacheEntries {
                 let evicted = self.previewCacheOrder.removeFirst()
@@ -522,17 +572,77 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             self.stateLock.unlock()
 
             guard isLatestPreview, let currentGraph else { return }
-            guard currentGraph.canonicalFormat.sampleRate == buffer.format.sampleRate else {
+            guard currentGraph.canonicalFormat.sampleRate == pressBuffer.format.sampleRate else {
                 // Sample rate changed during decode (e.g., Bluetooth HFP switch); skip stale-rate buffer without spuriously restarting.
                 return
             }
-            let latestVolume = Float(max(0.0, min(1.0, AppSettings.shared.snapshot().volume)))
-            guard latestVolume > 0.001 else { return }
+            let latestSettings = AppSettings.shared.snapshot()
+            guard latestSettings.volume > 0.001 else { return }
 
-            if !currentGraph.playPreview(buffer: buffer, volume: latestVolume) {
+            let pressGain = Self.normalizedPreviewPressGain(volume: latestSettings.volume)
+            if !currentGraph.playPreview(buffer: pressBuffer, volume: pressGain) {
                 self.scheduleEngineRestartIfNeeded(throttled: true)
+                return
+            }
+            if releaseBuffer != nil {
+                self.schedulePreviewRelease(cacheKey: cacheKey, generation: generation, settings: latestSettings)
             }
         }
+    }
+
+    private static func normalizedPreviewPressGain(volume: Double) -> Float {
+        Float(max(0.0, min(1.0, volume))) * previewPressGainScale
+    }
+
+    private static func normalizedPreviewReleaseGain(volume: Double, releaseVolume: Double) -> Float {
+        let base = Float(max(0.0, min(1.0, volume)))
+        let rel = Float(max(0.0, min(1.0, releaseVolume)))
+        return base * previewPressGainScale * rel * previewReleaseGainScale
+    }
+
+    private func schedulePreviewRelease(
+        cacheKey: PreviewCacheKey,
+        generation: UInt64,
+        settings: SettingsSnapshot
+    ) {
+        guard settings.releaseEnabled, settings.releaseVolume > 0.001 else { return }
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let latestSettings = AppSettings.shared.snapshot()
+            guard latestSettings.releaseEnabled,
+                  latestSettings.volume > 0.001,
+                  latestSettings.releaseVolume > 0.001 else {
+                return
+            }
+
+            self.stateLock.lock()
+            guard self.previewGeneration == generation,
+                  let currentGraph = self.graph,
+                  let releaseBuffer = self.previewCache[cacheKey]?.release,
+                  releaseBuffer.format.sampleRate == currentGraph.canonicalFormat.sampleRate else {
+                self.stateLock.unlock()
+                return
+            }
+            self.pendingPreviewReleaseWorkItem = nil
+            self.stateLock.unlock()
+
+            let gain = Self.normalizedPreviewReleaseGain(
+                volume: latestSettings.volume,
+                releaseVolume: latestSettings.releaseVolume
+            )
+            _ = currentGraph.playPreviewRelease(buffer: releaseBuffer, volume: gain)
+        }
+
+        stateLock.lock()
+        guard previewGeneration == generation else {
+            stateLock.unlock()
+            return
+        }
+        pendingPreviewReleaseWorkItem?.cancel()
+        pendingPreviewReleaseWorkItem = workItem
+        stateLock.unlock()
+
+        playbackQueue.asyncAfter(deadline: .now() + Self.previewReleaseDelaySeconds, execute: workItem)
     }
 
     // MARK: - Playback Core
@@ -557,6 +667,29 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             : 1.0
         guard releaseScale > 0.001 else { return }
 
+        // Dispatch audio lock acquisition & AVAudioPlayerNode scheduling off CGEventTap callback thread.
+        playbackQueue.async { [weak self] in
+            self?.performPlayOnPlaybackQueue(
+                group: group,
+                phase: phase,
+                tier: tier,
+                keyCode: keyCode,
+                volumeMultiplier: volumeMultiplier,
+                settings: settings,
+                releaseScale: releaseScale
+            )
+        }
+    }
+
+    private func performPlayOnPlaybackQueue(
+        group: KeyGroup,
+        phase: KeyPhase,
+        tier: VelocityTier,
+        keyCode: UInt16,
+        volumeMultiplier: Double,
+        settings: SettingsSnapshot,
+        releaseScale: Float
+    ) {
         stateLock.lock()
         guard let activeGraph = graph else {
             stateLock.unlock()
@@ -748,13 +881,27 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         return nil
     }
 
+    private static func previewReleaseURL(for pack: SoundPack) -> URL? {
+        for group in [KeyGroup.alpha, .space, .enter, .modifier, .backspace, .navigation] {
+            if let first = pack.soundURLs(for: group, phase: .release).first {
+                return first
+            }
+        }
+        return nil
+    }
+
     private static func loadAndConvertPCMBuffer(from url: URL, targetFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
         do {
             let file = try AVAudioFile(forReading: url)
-            guard file.length > 0 else { return nil }
-
             let sourceFormat = file.processingFormat
-            guard sourceFormat.sampleRate > 0, sourceFormat.channelCount > 0 else { return nil }
+            guard file.length > 0,
+                  file.length <= maxSupportedFrames,
+                  sourceFormat.sampleRate >= minSupportedSampleRate,
+                  sourceFormat.sampleRate <= maxSupportedSampleRate,
+                  sourceFormat.channelCount >= 1,
+                  sourceFormat.channelCount <= maxSupportedChannels else {
+                return nil
+            }
 
             let maxFrames = AVAudioFramePosition(sourceFormat.sampleRate * maxBufferDurationSeconds)
             let framesToRead = AVAudioFrameCount(max(0, min(file.length, maxFrames)))
@@ -892,8 +1039,11 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         }
 
         let previewPlayer = AVAudioPlayerNode()
+        let previewReleasePlayer = AVAudioPlayerNode()
         engine.attach(previewPlayer)
+        engine.attach(previewReleasePlayer)
         engine.connect(previewPlayer, to: masterMixer, format: canonicalFormat)
+        engine.connect(previewReleasePlayer, to: masterMixer, format: canonicalFormat)
 
         let newGraph = AudioGraph(
             engine: engine,
@@ -903,6 +1053,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             reverb: reverb,
             peakLimiter: peakLimiter,
             previewPlayer: previewPlayer,
+            previewReleasePlayer: previewReleasePlayer,
             voices: voices
         )
 

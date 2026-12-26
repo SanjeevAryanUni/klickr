@@ -6,8 +6,9 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PACKAGE_DIR="$ROOT_DIR/Klickr"
 BUILD_DIR="$PACKAGE_DIR/.build/release"
 APP_DIR="$ROOT_DIR/Klickr.app"
-APP_VERSION="${APP_VERSION:-2.1.0}"
-APP_BUILD="${APP_BUILD:-3}"
+APP_VERSION="${APP_VERSION:-2.2.0}"
+APP_BUILD="${APP_BUILD:-4}"
+UNIVERSAL="${UNIVERSAL:-0}"
 INSTALL=false
 LAUNCH=false
 
@@ -22,8 +23,9 @@ Options:
   -h, --help    Show this help message.
 
 Environment:
-  APP_VERSION   CFBundleShortVersionString (default: 2.1.0).
-  APP_BUILD     CFBundleVersion (default: 3).
+  APP_VERSION   CFBundleShortVersionString (default: 2.2.0).
+  APP_BUILD     CFBundleVersion (default: 4).
+  UNIVERSAL     Set to 1 to build a Universal Binary (arm64 + x86_64).
   SIGN_IDENTITY Override code-signing identity (hash, name, or "-" for ad-hoc).
                 Defaults to the first valid "Apple Development" identity if
                 available so macOS TCC permissions persist across rebuilds,
@@ -66,8 +68,20 @@ if [[ ! "$APP_BUILD" =~ ^[0-9A-Za-z._-]+$ ]]; then
     exit 1
 fi
 
-echo "Building Klickr v${APP_VERSION} (build ${APP_BUILD}, Release)..."
-(cd "$PACKAGE_DIR" && swift build -c release)
+if [[ "$UNIVERSAL" == "1" ]]; then
+    echo "Building Klickr v${APP_VERSION} (build ${APP_BUILD}, Release, Universal arm64 + x86_64)..."
+    (cd "$PACKAGE_DIR" && swift build -c release --arch arm64 --arch x86_64)
+    BUILD_DIR="$(cd "$PACKAGE_DIR" && swift build --show-bin-path -c release --arch arm64 --arch x86_64)"
+else
+    echo "Building Klickr v${APP_VERSION} (build ${APP_BUILD}, Release)..."
+    (cd "$PACKAGE_DIR" && swift build -c release)
+    BUILD_DIR="$(cd "$PACKAGE_DIR" && swift build --show-bin-path -c release)"
+fi
+
+if [[ ! -x "$BUILD_DIR/Klickr" ]]; then
+    echo "Error: Built Klickr executable not found at $BUILD_DIR/Klickr" >&2
+    exit 1
+fi
 
 ICON_PATH="$PACKAGE_DIR/AppIcon.icns"
 if [[ ! -f "$ICON_PATH" && -f "$SCRIPT_DIR/generate_app_icon.swift" ]]; then
@@ -84,6 +98,15 @@ mkdir -p "$STAGING_APP/Contents/MacOS" "$STAGING_APP/Contents/Resources"
 
 cp "$BUILD_DIR/Klickr" "$STAGING_APP/Contents/MacOS/Klickr"
 chmod +x "$STAGING_APP/Contents/MacOS/Klickr"
+
+if [[ "$UNIVERSAL" == "1" ]]; then
+    BIN_ARCHS="$(lipo -archs "$STAGING_APP/Contents/MacOS/Klickr" 2>/dev/null || true)"
+    if [[ "$BIN_ARCHS" != *"arm64"* || "$BIN_ARCHS" != *"x86_64"* ]]; then
+        echo "Error: Universal binary missing expected architectures (got: ${BIN_ARCHS:-none})" >&2
+        exit 1
+    fi
+    echo "Verified Universal Binary architectures: $BIN_ARCHS"
+fi
 
 # Copy SwiftPM resource bundle once without duplicating SoundPacks.
 RESOURCE_BUNDLE="$BUILD_DIR/Klickr_KlickrCore.bundle"
@@ -156,7 +179,10 @@ if [[ -n "${SIGN_IDENTITY:-}" ]]; then
     if [[ "$USE_HARDENED_RUNTIME" == true ]]; then
         SIGN_ARGS+=(--options runtime --timestamp)
     fi
-    codesign "${SIGN_ARGS[@]}" "$STAGING_APP"
+    if ! codesign "${SIGN_ARGS[@]}" "$STAGING_APP"; then
+        echo "Error: Code signing failed for identity '$RESOLVED_IDENTITY'." >&2
+        exit 1
+    fi
 else
     DEV_LINES="$(security find-identity -v -p codesigning 2>/dev/null | grep '"Apple Development:' || true)"
     SIGNED_OK=false
@@ -182,15 +208,25 @@ else
     if [[ "$SIGNED_OK" != true ]]; then
         SIGN_LABEL="ad-hoc"
         echo "Code-signing Klickr.app ($SIGN_LABEL)..."
-        codesign --force --deep --sign - "$STAGING_APP"
+        if ! codesign --force --deep --sign - "$STAGING_APP"; then
+            echo "Error: Ad-hoc code signing failed." >&2
+            exit 1
+        fi
     fi
 fi
 
 echo "Signed Klickr.app with: $SIGN_LABEL"
-codesign --verify --deep --strict "$STAGING_APP"
+if ! codesign --verify --deep --strict "$STAGING_APP"; then
+    echo "Error: Code signature verification failed for staged bundle." >&2
+    exit 1
+fi
 
 rm -rf "$APP_DIR"
 ditto "$STAGING_APP" "$APP_DIR"
+if ! codesign --verify --deep --strict "$APP_DIR"; then
+    echo "Error: Code signature verification failed for $APP_DIR." >&2
+    exit 1
+fi
 
 echo "Built and verified: $APP_DIR"
 

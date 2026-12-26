@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use evdev::{Device, InputEventKind, Key};
 
-use klickr::keygroup::KeyStateTracker;
-use klickr::velocity::VelocityClassifier;
+use klickr::config::AppConfig;
+use klickr::keygroup::{KeyEventDecision, KeyGroup, KeyPhase, KeyStateTracker};
+use klickr::velocity::{VelocityClassifier, VelocityResult, VelocityTier};
 
 use crate::evdev_map::evdev_to_vk;
 use crate::hotkey::MuteHotkeyTracker;
@@ -24,6 +25,7 @@ pub struct TrackerState {
     keys: KeyStateTracker,
     velocity: VelocityClassifier,
     hotkey: MuteHotkeyTracker,
+    active_velocities: HashMap<u16, VelocityResult>,
 }
 
 impl TrackerState {
@@ -32,7 +34,14 @@ impl TrackerState {
             keys: KeyStateTracker::new(),
             velocity: VelocityClassifier::default(),
             hotkey: MuteHotkeyTracker::new(),
+            active_velocities: HashMap::new(),
         }
+    }
+
+    fn reset_typing_state(&mut self) {
+        self.keys.reset();
+        self.velocity.reset();
+        self.active_velocities.clear();
     }
 }
 
@@ -101,11 +110,10 @@ impl Drop for EvdevMonitor {
     }
 }
 
-/// Resets held-key tracking and cadence EWMA without clearing hotkey modifiers.
+/// Resets held-key tracking, remembered velocities, and cadence EWMA without clearing hotkey modifiers.
 pub fn reset_keys(tracker: &SharedTracker) {
     if let Ok(mut guard) = tracker.lock() {
-        guard.keys.reset();
-        guard.velocity.reset();
+        guard.reset_typing_state();
     }
 }
 
@@ -291,8 +299,7 @@ fn handle_key_event(
     if cfg.hotkey_enabled && hotkey_triggered {
         let target_enabled = !cfg.is_enabled;
         if !target_enabled {
-            guard.keys.reset();
-            guard.velocity.reset();
+            guard.reset_typing_state();
         }
         drop(guard);
 
@@ -311,46 +318,25 @@ fn handle_key_event(
     }
 
     if !cfg.is_enabled {
-        guard.keys.reset();
-        guard.velocity.reset();
+        guard.reset_typing_state();
         drop(guard);
         state.set_status(AppStatus::Muted);
         return;
     }
 
     if cfg.auto_mute_on_mic && state.is_mic_active() {
-        guard.keys.reset();
-        guard.velocity.reset();
+        guard.reset_typing_state();
         drop(guard);
         state.set_status(AppStatus::MicActive);
         return;
     }
 
-    if is_repeat && !cfg.play_key_repeat {
-        return;
-    }
-
-    let decision = if is_down {
-        guard
-            .keys
-            .handle_key_down(vk_code, cfg.play_modifier_keys, cfg.play_key_repeat)
-    } else {
-        guard
-            .keys
-            .handle_key_up(vk_code, cfg.play_modifier_keys, cfg.release_enabled)
-    };
-
-    let Some(decision) = decision else {
-        return;
-    };
-    if !decision.should_play {
-        return;
-    }
-
     let now_sec = state.uptime_seconds();
-    let vel = guard
-        .velocity
-        .classify(now_sec, decision.group, cfg.velocity_mode, cfg.sensitivity);
+    let Some((decision, vel)) =
+        classify_key_decision(&mut guard, vk_code, is_down, is_repeat, now_sec, &cfg)
+    else {
+        return;
+    };
     drop(guard);
 
     state.set_status(AppStatus::Active);
@@ -363,6 +349,79 @@ fn handle_key_event(
         &cfg,
         false,
     );
+}
+
+/// Classifies velocity strictly on non-repeat, non-modifier `KeyPhase::Press` events and reuses
+/// the remembered velocity for `KeyPhase::Release` so key-up, modifier, and repeat events never
+/// distort cadence EWMA.
+fn classify_key_decision(
+    guard: &mut TrackerState,
+    vk_code: u16,
+    is_down: bool,
+    is_repeat: bool,
+    now_sec: f64,
+    cfg: &AppConfig,
+) -> Option<(KeyEventDecision, VelocityResult)> {
+    if is_repeat && !cfg.play_key_repeat {
+        return None;
+    }
+
+    let decision = if is_down {
+        guard
+            .keys
+            .handle_key_down(vk_code, cfg.play_modifier_keys, cfg.play_key_repeat)?
+    } else {
+        guard
+            .keys
+            .handle_key_up(vk_code, cfg.play_modifier_keys, cfg.release_enabled)?
+    };
+
+    match decision.phase {
+        KeyPhase::Press => {
+            if !decision.should_play {
+                return None;
+            }
+            let vel = if is_repeat || decision.is_repeat {
+                guard
+                    .active_velocities
+                    .get(&vk_code)
+                    .copied()
+                    .unwrap_or(VelocityResult {
+                        tier: VelocityTier::Medium,
+                        volume_multiplier: 0.72,
+                    })
+            } else if decision.group == KeyGroup::Modifier {
+                VelocityClassifier::default().classify(
+                    now_sec,
+                    decision.group,
+                    cfg.velocity_mode,
+                    cfg.sensitivity,
+                )
+            } else {
+                guard.velocity.classify(
+                    now_sec,
+                    decision.group,
+                    cfg.velocity_mode,
+                    cfg.sensitivity,
+                )
+            };
+            if !is_repeat && !decision.is_repeat {
+                guard.active_velocities.insert(vk_code, vel);
+            }
+            Some((decision, vel))
+        }
+        KeyPhase::Release => {
+            let remembered = guard.active_velocities.remove(&vk_code);
+            if !decision.should_play {
+                return None;
+            }
+            let vel = remembered.unwrap_or(VelocityResult {
+                tier: VelocityTier::Medium,
+                volume_multiplier: 0.72,
+            });
+            Some((decision, vel))
+        }
+    }
 }
 
 /// Summary of `/dev/input/event*` readability and group membership for `--doctor`.
@@ -421,4 +480,78 @@ fn current_user_in_input_group() -> bool {
     String::from_utf8_lossy(&output.stdout)
         .split_whitespace()
         .any(|g| g == "input")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use klickr::keygroup::vk;
+
+    #[test]
+    fn key_up_reuses_press_velocity_and_does_not_mutate_ewma() {
+        let mut guard = TrackerState::new();
+        let mut cfg = AppConfig::default();
+        cfg.release_enabled = true;
+
+        let (_, press_a) = classify_key_decision(&mut guard, vk::A, true, false, 1.00, &cfg)
+            .expect("press A");
+        let (_, press_s) = classify_key_decision(&mut guard, vk::S, true, false, 1.08, &cfg)
+            .expect("press S");
+        let ewma_after_presses = guard.velocity.ewma_interval();
+
+        let (rel_a_dec, rel_a_vel) =
+            classify_key_decision(&mut guard, vk::A, false, false, 1.90, &cfg)
+                .expect("release A");
+        let (rel_s_dec, rel_s_vel) =
+            classify_key_decision(&mut guard, vk::S, false, false, 2.50, &cfg)
+                .expect("release S");
+
+        assert_eq!(rel_a_dec.phase, KeyPhase::Release);
+        assert_eq!(rel_s_dec.phase, KeyPhase::Release);
+        assert_eq!(rel_a_vel, press_a);
+        assert_eq!(rel_s_vel, press_s);
+        assert!(
+            (guard.velocity.ewma_interval() - ewma_after_presses).abs() < 1e-12,
+            "key-up must not distort cadence EWMA"
+        );
+    }
+
+    #[test]
+    fn modifier_and_repeat_do_not_mutate_ewma() {
+        let mut guard = TrackerState::new();
+        let mut cfg = AppConfig::default();
+        cfg.play_modifier_keys = true;
+        cfg.play_key_repeat = true;
+        cfg.release_enabled = true;
+
+        let (_, press_a) = classify_key_decision(&mut guard, vk::A, true, false, 1.00, &cfg)
+            .expect("press A");
+        let (_, _) = classify_key_decision(&mut guard, vk::S, true, false, 1.12, &cfg)
+            .expect("press S");
+        let ewma_before = guard.velocity.ewma_interval();
+
+        let (rep_dec, rep_vel) =
+            classify_key_decision(&mut guard, vk::A, true, true, 1.60, &cfg)
+                .expect("repeat A when enabled");
+        assert!(rep_dec.is_repeat);
+        assert_eq!(rep_vel, press_a);
+        assert!((guard.velocity.ewma_interval() - ewma_before).abs() < 1e-12);
+
+        let (mod_press, mod_vel) =
+            classify_key_decision(&mut guard, vk::LSHIFT, true, false, 2.00, &cfg)
+                .expect("modifier press");
+        assert_eq!(mod_press.group, KeyGroup::Modifier);
+        assert!((guard.velocity.ewma_interval() - ewma_before).abs() < 1e-12);
+
+        let (mod_rel, mod_rel_vel) =
+            classify_key_decision(&mut guard, vk::LSHIFT, false, false, 2.25, &cfg)
+                .expect("modifier release");
+        assert_eq!(mod_rel.phase, KeyPhase::Release);
+        assert_eq!(mod_rel_vel, mod_vel);
+        assert!((guard.velocity.ewma_interval() - ewma_before).abs() < 1e-12);
+
+        cfg.play_key_repeat = false;
+        assert!(classify_key_decision(&mut guard, vk::A, true, true, 2.30, &cfg).is_none());
+        assert!((guard.velocity.ewma_interval() - ewma_before).abs() < 1e-12);
+    }
 }

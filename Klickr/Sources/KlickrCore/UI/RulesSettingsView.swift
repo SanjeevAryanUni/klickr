@@ -3,6 +3,13 @@ import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
+public enum ShortcutCaptureDecision: Equatable, Sendable {
+    case cancel
+    case ignoreModifierOnly
+    case rejectMissingModifier
+    case accept(keyCode: UInt32, modifiers: UInt32)
+}
+
 public struct RulesSettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var micMonitor = AudioActivityMonitor.shared
@@ -12,8 +19,28 @@ public struct RulesSettingsView: View {
     @State private var showingCreditsSheet = false
     @State private var showingResetConfirmation = false
     @State private var launchAtLoginNotice: String?
+    @State private var isRecordingHotkey = false
+    @State private var hotkeyMonitor: Any?
+    @State private var recordingHint: String?
 
     public init() {}
+
+    public static func evaluateShortcutKeyEvent(
+        keyCode: UInt16,
+        modifierFlags: NSEvent.ModifierFlags
+    ) -> ShortcutCaptureDecision {
+        if keyCode == 53 { // Esc cancels shortcut recording cleanly
+            return .cancel
+        }
+        if AppSettings.isModifierKeyCode(keyCode) {
+            return .ignoreModifierOnly
+        }
+        let carbonMods = AppSettings.carbonModifiers(from: modifierFlags)
+        guard (carbonMods & AppSettings.requiredHotkeyModifierMask) != 0 else {
+            return .rejectMissingModifier
+        }
+        return .accept(keyCode: UInt32(keyCode), modifiers: carbonMods)
+    }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -22,6 +49,9 @@ public struct RulesSettingsView: View {
             systemCard
             privacyCard
             footerRow
+        }
+        .onDisappear {
+            stopRecordingHotkey()
         }
         .sheet(isPresented: $showingCreditsSheet) {
             CreditsSheetView(packs: packLibrary.packs)
@@ -71,32 +101,75 @@ public struct RulesSettingsView: View {
 
                 Divider()
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Toggle("Global Mute Hotkey", isOn: $settings.hotkeyEnabled)
                             .font(.system(size: 11))
                             .toggleStyle(.switch)
                             .controlSize(.mini)
                         Spacer()
-                        Text("⌘⇧M")
+                        Text(isRecordingHotkey ? "Press keys…" : settings.hotkeyDisplayString)
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 2)
-                            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                isRecordingHotkey ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.14),
+                                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .stroke(isRecordingHotkey ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 0.75)
+                            )
+                            .foregroundStyle(isRecordingHotkey ? Color.accentColor : .secondary)
                     }
 
-                    if settings.hotkeyEnabled,
-                       let hotkeyError = globalHotkey.registrationError,
-                       !hotkeyError.isEmpty {
+                    HStack(spacing: 6) {
+                        if isRecordingHotkey {
+                            Text("Include ⌘, ⌃, or ⌥ · Esc cancels")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Toggle Klickr on or off from any app.")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        Button(isRecordingHotkey ? "Cancel" : "Record…") {
+                            if isRecordingHotkey {
+                                stopRecordingHotkey()
+                            } else {
+                                startRecordingHotkey()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .accessibilityLabel(isRecordingHotkey ? "Cancel recording global mute hotkey" : "Record custom global mute hotkey")
+
+                        if !settings.isDefaultHotkey {
+                            Button("Reset") {
+                                stopRecordingHotkey()
+                                settings.resetHotkey()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .accessibilityLabel("Reset global mute hotkey to Command Shift M")
+                        }
+                    }
+
+                    if let recordingHint {
+                        Text(recordingHint)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(Color.klickrWarningText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if settings.hotkeyEnabled,
+                              let hotkeyError = globalHotkey.registrationError,
+                              !hotkeyError.isEmpty {
                         Text(hotkeyError)
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundStyle(Color.klickrWarningText)
                             .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        Text("Toggle Klickr on or off from any app.")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -379,7 +452,54 @@ public struct RulesSettingsView: View {
         }
     }
 
+    @MainActor
+    private func startRecordingHotkey() {
+        stopRecordingHotkey()
+        isRecordingHotkey = true
+        recordingHint = nil
+        AppDelegate.shared?.isRecordingHotkey = true
+        GlobalHotkey.shared.setRecordingPaused(true)
+
+        hotkeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let decision = Self.evaluateShortcutKeyEvent(
+                keyCode: event.keyCode,
+                modifierFlags: event.modifierFlags
+            )
+            switch decision {
+            case .cancel:
+                stopRecordingHotkey()
+                return nil
+            case .ignoreModifierOnly:
+                return nil
+            case .rejectMissingModifier:
+                recordingHint = "Include at least one modifier key (⌘, ⌃, or ⌥)."
+                return nil
+            case .accept(let keyCode, let modifiers):
+                settings.hotkeyKeyCode = keyCode
+                settings.hotkeyModifiers = modifiers
+                if !settings.hotkeyEnabled {
+                    settings.hotkeyEnabled = true
+                }
+                stopRecordingHotkey()
+                return nil
+            }
+        }
+    }
+
+    @MainActor
+    private func stopRecordingHotkey() {
+        if let hotkeyMonitor {
+            NSEvent.removeMonitor(hotkeyMonitor)
+            self.hotkeyMonitor = nil
+        }
+        isRecordingHotkey = false
+        recordingHint = nil
+        AppDelegate.shared?.isRecordingHotkey = false
+        GlobalHotkey.shared.setRecordingPaused(false)
+    }
+
     private func resetAllSettings() {
+        stopRecordingHotkey()
         settings.resetAllDefaults()
         let fallbackPack = packLibrary.pack(withId: settings.selectedPackId) ?? packLibrary.packs.first
         if let pack = fallbackPack {
@@ -393,7 +513,7 @@ public struct RulesSettingsView: View {
     }
 
     private var appVersionDisplay: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         if let build, !build.isEmpty {
             return "v\(version) (\(build))"
