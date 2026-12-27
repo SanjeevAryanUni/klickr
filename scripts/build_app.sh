@@ -6,8 +6,8 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PACKAGE_DIR="$ROOT_DIR/Klickr"
 BUILD_DIR="$PACKAGE_DIR/.build/release"
 APP_DIR="$ROOT_DIR/Klickr.app"
-APP_VERSION="${APP_VERSION:-2.3.0}"
-APP_BUILD="${APP_BUILD:-4}"
+APP_VERSION="${APP_VERSION:-2.4.0}"
+APP_BUILD="${APP_BUILD:-5}"
 UNIVERSAL="${UNIVERSAL:-0}"
 INSTALL=false
 LAUNCH=false
@@ -18,13 +18,13 @@ Usage: ./scripts/build_app.sh [--install] [--no-launch]
 
 Options:
   --install     Atomically install Klickr.app to /Applications/Klickr.app,
-                clear any quarantine attribute, and launch it.
+                and launch it.
   --no-launch   When combined with --install, skip launching after install.
   -h, --help    Show this help message.
 
 Environment:
-  APP_VERSION   CFBundleShortVersionString (default: 2.3.0).
-  APP_BUILD     CFBundleVersion (default: 4).
+  APP_VERSION   CFBundleShortVersionString (default: 2.4.0).
+  APP_BUILD     CFBundleVersion (default: 5).
   UNIVERSAL     Set to 1 to build a Universal Binary (arm64 + x86_64).
   SIGN_IDENTITY Override code-signing identity (hash, name, or "-" for ad-hoc).
                 Defaults to the first valid "Apple Development" identity if
@@ -238,7 +238,6 @@ if [[ "$INSTALL" == true ]]; then
     # Stage and verify the replacement bundle BEFORE stopping the running app.
     rm -rf "$DEST_TMP"
     ditto "$APP_DIR" "$DEST_TMP"
-    xattr -dr com.apple.quarantine "$DEST_TMP" 2>/dev/null || true
     if ! codesign --verify --deep --strict "$DEST_TMP"; then
         rm -rf "$DEST_TMP"
         exit 1

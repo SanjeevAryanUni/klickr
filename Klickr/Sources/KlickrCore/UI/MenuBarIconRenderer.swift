@@ -42,7 +42,7 @@ public enum MenuBarIconState: Equatable, Sendable {
         case .pausedMicActive:
             return "Klickr — Auto-muted while microphone is active"
         case .pausedSecureInput:
-            return "Klickr — Paused in password field"
+            return "Klickr — Paused by Secure Input"
         case .pausedExcludedApp(let appName):
             return "Klickr — Muted in \(appName)"
         case .permissionRequired:

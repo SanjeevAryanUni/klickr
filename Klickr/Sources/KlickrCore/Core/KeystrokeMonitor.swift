@@ -273,15 +273,10 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         CGPreflightListenEventAccess()
     }
 
-    public static func isPermissionGranted() -> Bool {
-        isAccessibilityGranted() && isInputMonitoringGranted()
-    }
-
-    public static func requestPermissions() {
-        let options: NSDictionary = [axTrustedCheckOptionPromptKey: true]
-        _ = AXIsProcessTrustedWithOptions(options)
-        _ = CGRequestListenEventAccess()
-        openAccessibilitySettings()
+    // Let the system's listen-access preflight and actual event tap determine
+    // readiness. Do not prompt for both privacy grants on a fresh install.
+    public static func canAttemptListening(accessibility: Bool, inputMonitoring: Bool) -> Bool {
+        inputMonitoring || accessibility
     }
 
     public static func requestAccessibilityPermission() {
@@ -517,7 +512,12 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         lifecycleLock.unlock()
 
         if started && !hasTap {
-            attemptStartEventTapThread()
+            if Self.canAttemptListening(accessibility: ax, inputMonitoring: im) {
+                attemptStartEventTapThread()
+            } else {
+                // Keep Test and pack previews usable without requesting input access.
+                startPermissionRetryTimer()
+            }
         } else if hasTap {
             stopPermissionRetryTimer()
         }

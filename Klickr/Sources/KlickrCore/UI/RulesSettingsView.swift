@@ -336,7 +336,7 @@ public struct RulesSettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Zero Keystroke Logging")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("Key events are classified transiently in memory solely to trigger sound playback. Nothing is recorded, saved to disk, or sent over the network, and password fields auto-pause automatically.")
+                        Text("Key presses trigger sounds locally. Klickr never saves or sends typed text. It pauses while macOS Secure Input is active. Some password fields do not enable it. Use mute or exclude sensitive apps.")
                             .font(.system(size: 9.5))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -517,7 +517,7 @@ public struct RulesSettingsView: View {
     }
 
     private var appVersionDisplay: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.4.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         if let build, !build.isEmpty {
             return "v\(version) (\(build))"

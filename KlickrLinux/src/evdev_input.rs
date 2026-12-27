@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-use evdev::{Device, EventType, InputEventKind, Key};
+use evdev::{Device, EventType, KeyCode};
 
 use klickr::config::AppConfig;
 use klickr::keygroup::{vk, KeyEventDecision, KeyGroup, KeyPhase, KeyStateTracker};
@@ -18,7 +18,6 @@ use klickr::velocity::{VelocityClassifier, VelocityResult, VelocityTier};
 
 use crate::evdev_map::evdev_to_vk;
 use crate::hotkey::MuteHotkeyTracker;
-use crate::service::set_fd_nonblocking;
 use crate::{AppState, AppStatus};
 
 const DEV_INPUT_DIR: &str = "/dev/input";
@@ -32,8 +31,7 @@ const NODE_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const SYN_DROPPED: u16 = 3;
 
-/// Reader thread handles with a joinable flag (false = detached fallback).
-type ReaderHandles = Arc<Mutex<Vec<(JoinHandle<()>, bool)>>>;
+type ReaderHandles = Arc<Mutex<Vec<JoinHandle<()>>>>;
 
 const MOD_LCTRL: u8 = 1 << 0;
 const MOD_RCTRL: u8 = 1 << 1;
@@ -283,7 +281,7 @@ pub type SharedTracker = Arc<Mutex<TrackerState>>;
 
 /// Strictly read-only Linux `evdev` keyboard listener with USB hot-plug polling.
 ///
-/// Opens `/dev/input/event*` devices via `Device::open` and NEVER calls `grab()`,
+/// Opens `/dev/input/event*` devices via a read-only file descriptor and NEVER calls `grab()`,
 /// so keystrokes always pass untouched to Wayland/X11 compositors. Never logs
 /// characters, key names, or typing contents.
 pub struct EvdevMonitor {
@@ -291,9 +289,6 @@ pub struct EvdevMonitor {
     wake_signal: Arc<(Mutex<bool>, Condvar)>,
     tracker: SharedTracker,
     scanner_handle: Option<JoinHandle<()>>,
-    /// Per-device reader handles with a joinable flag: readers whose device
-    /// could not be set non-blocking may block in `read()` indefinitely and
-    /// must be detached rather than joined (joining would hang shutdown).
     reader_handles: ReaderHandles,
 }
 
@@ -349,17 +344,14 @@ impl EvdevMonitor {
         }
         // Readers wait in `libc::poll()` on `[device_fd, stop_pipe_rd]` and use
         // non-blocking reads, so they wake immediately on shutdown and can be
-        // joined cleanly. A reader whose device refused O_NONBLOCK stays detached
-        // so it can never hang shutdown.
+        // joined cleanly. O_NONBLOCK is set when the descriptor opens.
         let handles = self
             .reader_handles
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
-        for (handle, joinable) in handles {
-            if joinable {
-                let _ = handle.join();
-            }
+        for handle in handles {
+            let _ = handle.join();
         }
     }
 }
@@ -387,10 +379,25 @@ fn is_event_node(path: &Path) -> bool {
         })
 }
 
+// Device::open tries read/write first. Pass an already-open read-only
+// descriptor instead, even when the input group also permits writes.
+fn input_fd(path: &Path) -> std::io::Result<OwnedFd> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map(Into::into)
+}
+
+fn open_input_device(path: &Path) -> std::io::Result<Device> {
+    Device::from_fd(input_fd(path)?)
+}
+
 fn is_keyboard_device(device: &Device) -> bool {
     device
         .supported_keys()
-        .is_some_and(|keys| keys.contains(Key::KEY_A) && keys.contains(Key::KEY_ENTER))
+        .is_some_and(|keys| keys.contains(KeyCode::KEY_A) && keys.contains(KeyCode::KEY_ENTER))
 }
 
 fn scanner_loop(
@@ -420,7 +427,7 @@ fn scanner_loop(
             // Prune finished reader handles so the vec cannot grow unboundedly
             // across hot-plug cycles.
             if let Ok(mut handles) = reader_handles.lock() {
-                handles.retain(|(handle, _)| !handle.is_finished());
+                handles.retain(|handle| !handle.is_finished());
             }
             skipped_nodes.retain(|_, checked| checked.elapsed() < NODE_RECHECK_INTERVAL);
 
@@ -441,25 +448,12 @@ fn scanner_loop(
                     continue;
                 }
 
-                match Device::open(&path) {
+                match open_input_device(&path) {
                     Ok(device) => {
                         if !is_keyboard_device(&device) {
                             skipped_nodes.insert(path, Instant::now());
                             continue;
                         }
-                        // Non-blocking reads let stop() join reader threads
-                        // instead of leaking them blocked in kernel read().
-                        let joinable = match set_fd_nonblocking(device.as_raw_fd()) {
-                            Ok(()) => true,
-                            Err(err) => {
-                                eprintln!(
-                                    "[klickr] Warning: could not set {} non-blocking ({err}); \
-                                     reader will be detached on shutdown",
-                                    path.display()
-                                );
-                                false
-                            }
-                        };
                         if let Ok(mut set) = active_paths.lock() {
                             if !set.insert(path.clone()) {
                                 continue;
@@ -499,7 +493,7 @@ fn scanner_loop(
                         match spawn_res {
                             Ok(handle) => {
                                 if let Ok(mut handles) = reader_handles.lock() {
-                                    handles.push((handle, joinable));
+                                    handles.push(handle);
                                 }
                             }
                             Err(err) => {
@@ -574,7 +568,7 @@ fn reader_loop(
                         saw_syn_dropped = true;
                         break;
                     }
-                    if let InputEventKind::Key(_) = ev.kind() {
+                    if ev.event_type() == EventType::KEY {
                         let (is_down, is_repeat) = match ev.value() {
                             0 => (false, false),
                             1 => (true, false),
@@ -832,7 +826,7 @@ pub fn doctor_report() -> InputDoctorReport {
                 continue;
             }
             total_nodes += 1;
-            match Device::open(&path) {
+            match open_input_device(&path) {
                 Ok(device) => {
                     readable_nodes += 1;
                     if is_keyboard_device(&device) {
@@ -872,6 +866,16 @@ fn current_user_in_input_group() -> bool {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_descriptor_is_read_only_even_when_writable() {
+        let fd = input_fd(Path::new("/dev/null")).unwrap();
+        // SAFETY: fd remains owned and live for the duration of fcntl.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags, -1);
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+        assert_ne!(flags & libc::O_NONBLOCK, 0);
+    }
 
     #[test]
     fn resync_device_preserves_other_devices_and_seeds_held_keys_silently() {

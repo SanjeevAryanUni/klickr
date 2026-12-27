@@ -3,7 +3,7 @@
     Installs or uninstalls Klickr for Windows 10/11 (x64) without admin rights.
 
 .EXAMPLE
-    irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.3.0/install.ps1 | iex
+    irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.4.0/install.ps1 | iex
 
 .EXAMPLE
     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Latest
@@ -23,7 +23,7 @@ param(
 # it runs). The main-branch copy behaves the same; pass -Latest (or
 # -Version latest) to track the newest release. Bump together with the
 # version in the Cargo.toml files / CHANGELOG.
-$EmbeddedVersion = '2.3.0'
+$EmbeddedVersion = '2.4.0'
 
 $ErrorActionPreference = 'Stop'
 
@@ -174,7 +174,7 @@ function Invoke-Install {
     } else {
         if (-not $Version) { $Version = $EmbeddedVersion }
         if ($Version -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$') {
-            throw "Invalid version tag '$Version'. Expected format like v2.2.0 or 2.2.0-rc.1."
+            throw "Invalid version tag '$Version'. Expected format like v2.4.0 or 2.4.0-rc.1."
         }
         $normalized = $Version.TrimStart('v')
         $tag = "v$normalized"
@@ -218,6 +218,13 @@ function Invoke-Install {
 
         if ($null -eq $sourceRoot) {
             throw 'Extracted archive does not contain klickr.exe.'
+        }
+
+        $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $sourceRoot 'klickr.exe')
+        if ($signature.Status -eq 'NotSigned') {
+            Write-Warning 'This release is unsigned. Verify the publisher and release provenance before opening it.'
+        } elseif ($signature.Status -ne 'Valid') {
+            throw "Unexpected Authenticode result: $($signature.Status). Installation cancelled."
         }
 
         Stop-KlickrProcess
@@ -270,13 +277,13 @@ function Invoke-Install {
         Write-Host "Installed Klickr to $InstallDir."
         Write-Host "Created Start Menu shortcut: $ShortcutPath"
 
-        Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir
+        Write-Host "Open Klickr from the Start menu when ready. It listens for key presses to play sounds locally."
         Write-Host ''
-        Write-Host 'Klickr is now running in the system tray.'
+        Write-Host 'After launch, find Klickr in the system tray.'
         Write-Host '  - Left-click the tray icon to open the Klickr popover (right-click for quick menu).'
         Write-Host '  - Windows 11 tip: if you do not see the icon, check the "^" tray overflow menu and drag Klickr onto the taskbar.'
         Write-Host '  - Press Ctrl+Shift+M to mute or resume anytime.'
-        Write-Host '  - SmartScreen note: prebuilt releases are unsigned; if SmartScreen prompts on a manual download, choose "More info" -> "Run anyway".'
+        Write-Host '  - Exclude sensitive apps in Rules. Windows password fields do not automatically mute sounds.'
     } finally {
         if ($null -ne $stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
             Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -4,6 +4,23 @@ All notable changes to **Klickr** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0]
+
+### Getting started
+- **Mac** — Open Klickr from Applications and click **Test** in the menu bar. Enable Input Monitoring to hear typing in other apps. You may need to refresh or reopen after an upgrade.
+- **Windows** — Extract the entire ZIP. Keep `SoundPacks` beside `klickr.exe`. Use the tray icon to try a phrase in the new Typing Demo Studio.
+- **Linux** — Extract the tarball for your CPU or install the Fedora RPM. Run `klickr --doctor` before enabling the user service.
+
+### What's new
+- macOS shows a setup guide on first launch without input access. The listener waits for access, resets pending sounds on sleep and handles rapid presses in order.
+- Windows adds pack comparisons, improved tray and window behavior, and clearer audio and pack errors.
+- Linux opens input devices read-only for both listening and diagnostics. The service handles disconnected keyboards, multiple devices and shutdown more reliably.
+- The macOS and Windows scripts verify downloads and leave the first launch to you. macOS quarantine is preserved. The release workflow supports optional Developer ID notarization and Windows Authenticode signing.
+
+### Privacy and compatibility
+- Klickr processes global key presses locally. Sound can reveal typing rhythm. macOS pauses when Secure Input is active. Some password fields do not use it. Windows and Linux do not automatically detect password fields. Mute with **⌘⇧M** on Mac or **Ctrl+Shift+M** on Windows and Linux.
+- Check the signing information for your download before opening. A matching checksum alone does not identify the publisher.
+
 ## [2.3.0] - 2026-12-26
 
 ### Added

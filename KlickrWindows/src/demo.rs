@@ -15,7 +15,7 @@ pub const DEMO_PRESETS: &[(&str, &str)] = &[
     ("hello", "hello"),
     ("quick fox", "the quick brown fox"),
     ("click clack", "click, clack!"),
-    ("klickr", "klickr 2.3"),
+    ("klickr", "klickr 2.4"),
 ];
 
 /// A single scheduled press or release event in a demo phrase.

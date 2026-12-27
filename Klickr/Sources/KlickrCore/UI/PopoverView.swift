@@ -251,7 +251,7 @@ public struct PopoverView: View {
                 color: .blue,
                 symbol: "lock.fill",
                 symbolSize: 9.5,
-                text: "Paused in Password Field"
+                text: "Paused by Secure Input"
             )
 
         case .pausedMicActive:
@@ -323,15 +323,15 @@ public struct PopoverView: View {
                 Image(systemName: needsRestart ? "arrow.clockwise.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.klickrWarningText)
-                Text(needsRestart ? "Restart Required to Finish Setup" : "Permissions Needed for Global Typing")
+                Text(needsRestart ? "Restart Required to Finish Setup" : "Set up typing sounds")
                     .font(.system(size: 10.5, weight: .bold))
                     .foregroundStyle(Color.klickrWarningText)
                 Spacer()
                 Button {
                     KeystrokeMonitor.shared.refreshPermissionsAndStatus()
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 9.5, weight: .semibold))
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -339,19 +339,34 @@ public struct PopoverView: View {
                 .accessibilityLabel("Re-check permissions")
             }
 
-            VStack(spacing: 5) {
-                permissionRow(
-                    title: "Accessibility",
-                    granted: accessibilityGranted,
-                    actionTitle: "Open",
-                    action: { KeystrokeMonitor.requestAccessibilityPermission() }
-                )
+            if !needsRestart {
+                Text("Try Test above without keyboard access. For sound in other apps, enable Input Monitoring for Klickr. Key presses are processed on this Mac. Typed text is never logged.")
+                    .font(.system(size: 11))
+                    .fixedSize(horizontal: false, vertical: true)
                 permissionRow(
                     title: "Input Monitoring",
                     granted: inputMonitoringGranted,
-                    actionTitle: "Open",
+                    actionTitle: "Open Settings",
                     action: { KeystrokeMonitor.requestInputMonitoringPermission() }
                 )
+                if inputMonitoringGranted && !accessibilityGranted {
+                    Text("Still silent? Quit and reopen first. If the listener still cannot start, Accessibility can allow the fallback listener.")
+                        .font(.system(size: 11))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Quit & Reopen Klickr") { AppDelegate.relaunchApp() }
+                        .controlSize(.small)
+                    permissionRow(
+                        title: "Accessibility",
+                        granted: false,
+                        actionTitle: "Open Settings",
+                        action: { KeystrokeMonitor.requestAccessibilityPermission() },
+                        optional: true
+                    )
+                } else {
+                    Text("Return to the menu bar icon and click Refresh after enabling access.")
+                        .font(.system(size: 10.5))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             if needsRestart {
@@ -388,7 +403,7 @@ public struct PopoverView: View {
         )
     }
 
-    private func permissionRow(title: String, granted: Bool, actionTitle: String, action: @escaping () -> Void) -> some View {
+    private func permissionRow(title: String, granted: Bool, actionTitle: String, action: @escaping () -> Void, optional: Bool = false) -> some View {
         HStack(spacing: 6) {
             Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                 .font(.system(size: 10.5))
@@ -398,7 +413,7 @@ public struct PopoverView: View {
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.primary)
 
-            Text(granted ? "Granted" : "Required")
+            Text(granted ? "Granted" : (optional ? "Optional" : "Required"))
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(granted ? Color.klickrSuccessText : Color.klickrWarningText)
 
@@ -665,6 +680,6 @@ public struct PopoverView: View {
     }
 
     private var shortVersionString: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.4.0"
     }
 }

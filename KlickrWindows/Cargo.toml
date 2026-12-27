@@ -1,6 +1,6 @@
 [package]
 name = "klickr-windows"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 description = "Velocity-sensitive mechanical keyboard acoustics for Windows"
 license = "MIT"

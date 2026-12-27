@@ -5,7 +5,7 @@ REPO="SanjeevAryanUni/klickr"
 # Release this copy of the installer belongs to. A script downloaded from a
 # release tag installs THAT release by default (not whatever is latest when
 # it runs). Bump together with the version in Cargo.toml files / CHANGELOG.
-EMBEDDED_VERSION="2.3.0"
+EMBEDDED_VERSION="2.4.0"
 MODE="install"
 RAW_VERSION=""
 TMP_DIR=""
@@ -26,20 +26,20 @@ Usage:
   install.sh [--version <tag>|--latest] [--uninstall] [-h|--help]
 
 Options:
-  --version <tag>   Install a specific release tag (e.g., v2.2.0 or 2.2.0),
+  --version <tag>   Install a specific release tag (e.g., v2.4.0 or 2.4.0),
                     or 'latest' for the newest release.
   --latest          Install the newest release instead of this script's
-                    embedded version (v2.3.0).
+                    embedded version (v2.4.0).
   --uninstall       Remove Klickr from this system (keeps Linux user config).
   -h, --help        Show this help message.
 
-By default this script installs its embedded release (v2.3.0), so a script
-fetched from the v2.3.0 tag can never silently install a newer release.
+By default this script installs its embedded release (v2.4.0), so a script
+fetched from the v2.4.0 tag can never silently install a newer release.
 The copy on the main branch behaves the same way; pass --latest there if you
 want to track the newest release.
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.3.0/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.4.0/install.sh | bash
   curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --latest
   curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --uninstall
 EOF
@@ -105,7 +105,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --version)
             if [[ $# -lt 2 || -z "${2:-}" ]]; then
-                echo "Error: --version requires a value (e.g., v2.2.0)." >&2
+                echo "Error: --version requires a value (e.g., v2.4.0)." >&2
                 exit 1
             fi
             RAW_VERSION="$2"
@@ -114,7 +114,7 @@ while [[ $# -gt 0 ]]; do
         --version=*)
             RAW_VERSION="${1#--version=}"
             if [[ -z "$RAW_VERSION" ]]; then
-                echo "Error: --version requires a value (e.g., v2.2.0)." >&2
+                echo "Error: --version requires a value (e.g., v2.4.0)." >&2
                 exit 1
             fi
             shift
@@ -134,7 +134,7 @@ done
 validate_version() {
     local v="$1"
     if [[ ! "$v" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
-        echo "Error: Invalid version tag '$v'. Expected format like v2.2.0 or 2.2.0-rc.1." >&2
+        echo "Error: Invalid version tag '$v'. Expected format like v2.4.0 or 2.4.0-rc.1." >&2
         exit 1
     fi
 }
@@ -327,8 +327,6 @@ install_macos() {
         exit 1
     fi
 
-    stop_macos_app
-
     local staging_app="/Applications/.Klickr.app.staging.$$"
     local backup_app="/Applications/.Klickr.app.old.$$"
     rm -rf "$staging_app"
@@ -337,20 +335,17 @@ install_macos() {
     # Verify the code signature BEFORE replacing any existing installation.
     # A checksum proves the download matches SHA256SUMS.txt; codesign proves
     # the bundle itself is intact and consistently signed (ad-hoc included).
-    if command -v codesign >/dev/null 2>&1; then
-        if ! codesign --verify --deep --strict "$staging_app" >/dev/null 2>&1; then
-            if [[ "${KLICKR_ALLOW_UNSIGNED:-}" == "1" ]]; then
-                echo "Warning: codesign verification failed; continuing because KLICKR_ALLOW_UNSIGNED=1." >&2
-            else
-                rm -rf "$staging_app"
-                echo "Error: Code signature verification failed for the downloaded Klickr.app." >&2
-                echo "Refusing to install. Your existing installation (if any) was left untouched." >&2
-                echo "If you built this bundle yourself and trust it, re-run with KLICKR_ALLOW_UNSIGNED=1." >&2
-                exit 1
-            fi
-        fi
+    if ! codesign --verify --deep --strict "$staging_app"; then
+        rm -rf "$staging_app"
+        echo "Error: Invalid app signature. Your existing installation was left untouched." >&2
+        exit 1
+    fi
+    if codesign -dv "$staging_app" 2>&1 | grep -q 'Signature=adhoc'; then
+        echo "This build is ad-hoc signed. macOS cannot verify the developer." >&2
+        echo "Review the release and its provenance before opening the app." >&2
     fi
 
+    stop_macos_app
     if [[ -d "$dest_app" ]]; then
         rm -rf "$backup_app"
         mv "$dest_app" "$backup_app"
@@ -366,20 +361,17 @@ install_macos() {
         mv "$staging_app" "$dest_app"
     fi
 
-    xattr -dr com.apple.quarantine "$dest_app" 2>/dev/null || true
-
     echo "Installed Klickr to ${dest_app}."
-    open -a "$dest_app" || echo "Note: Could not auto-launch; open ${dest_app} manually."
+
 
     cat <<'EOF'
 
-Next steps (first-time setup & upgrade note):
-  1. Open System Settings -> Privacy & Security -> Accessibility and enable Klickr.
-  2. Open System Settings -> Privacy & Security -> Input Monitoring and enable Klickr.
-  3. Note: Ad-hoc signed GitHub Release builds replace the code signature on
-     upgrade, which requires re-enabling (or removing & re-adding) Klickr in
-     Accessibility & Input Monitoring, then choosing Quit & Reopen.
-  4. Toggle mute anytime with Cmd+Shift+M (or configure a custom hotkey in Rules).
+Next steps:
+  1. Open Klickr from Applications. Click its menu bar icon, then Test.
+  2. For typing in other apps, enable Input Monitoring for Klickr in
+     System Settings > Privacy & Security. Klickr processes key presses locally.
+  3. Refresh or quit and reopen. After an upgrade macOS may ask again.
+  4. Press Cmd+Shift+M to mute. Apps without Secure Input can still make sounds.
 EOF
 }
 
@@ -569,7 +561,9 @@ install_linux() {
 
     if [[ "$has_readable_evdev" != true ]]; then
         echo "Action required: No readable /dev/input/event* devices found."
-        echo "Add your user to the 'input' group (then log out and back in):"
+        echo "Ask your administrator for read access to keyboard devices."
+        echo "Optional: the input group grants broad device access to programs run by your account."
+        echo "If you accept this, run the following and log out and back in:"
         echo "  sudo usermod -aG input \"\$USER\""
         echo ""
     fi

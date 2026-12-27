@@ -131,6 +131,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         setupStatusBar()
         bindReactiveUpdates()
 
+        // Show setup once to users without input access. Keep subsequent
+        // login launches quiet and leave the card available in the menu bar.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let button = self.statusItem?.button,
+                  let popover = self.popover, !popover.isShown,
+                  Self.shouldPresentSetup(
+                    enabled: AppSettings.shared.isEnabled,
+                    alreadyShown: UserDefaults.standard.bool(forKey: "hasShownInputSetup"),
+                    hasTap: KeystrokeMonitor.shared.hasActiveTap,
+                    inputMonitoring: KeystrokeMonitor.isInputMonitoringGranted()
+                  ) else { return }
+            self.showPopover(relativeTo: button)
+            if popover.isShown {
+                UserDefaults.standard.set(true, forKey: "hasShownInputSetup")
+            }
+        }
+
         // 8. Refresh permissions & login-item state whenever app regains focus.
         activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -143,6 +160,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
                 self?.updateStatusItemAppearance()
             }
         }
+    }
+
+    nonisolated public static func shouldPresentSetup(
+        enabled: Bool, alreadyShown: Bool, hasTap: Bool, inputMonitoring: Bool
+    ) -> Bool {
+        enabled && !alreadyShown && !hasTap && !inputMonitoring
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

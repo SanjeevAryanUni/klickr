@@ -31,18 +31,18 @@ Reuses the shared Schema v2 sound packs directly from `../Klickr/Sources/KlickrC
 
 ## Native Popover UI
 
-Click the Klickr tray icon (left-click) to open the native `368×616` Windows 11 popover — no WebView2, no Chromium runtime, no taskbar clutter:
+Click the Klickr tray icon (left-click) to open the native `396×640` Windows 11 popover — no WebView2, no Chromium runtime, no taskbar clutter:
 
 - **First launch**: opens automatically once with a subtle tray tip. Launching `klickr.exe` again while it is already running brings the existing popover to the front.
-- **Top chrome**: Klickr icon, `v2.2.0` badge, **`Test`** button (press + 90 ms release), master enable pill switch, and honest status banner (`Active`, `Muted`, `Auto-muted · Mic`, `Paused · <exe>`, or audio/hook/hotkey/save errors with full hover tooltips).
-- **`Play` tab**: live telemetry (key group, `DOWN`/`UP`, 4-bar animated velocity meter, active voice count), continuous **Volume** + quick-mute icon, **`Thock ↔ Clack`** tone slider, **Upstroke Release** toggle & volume, and **Sound Pack Picker** with live search, category chips (`All`, `Clicky`, `Tactile`, `Linear`, `Vintage`, `Custom`), **`+ Import…`**, **`▶`** preview, and custom-pack removal.
+- **Top chrome**: Klickr icon, `v2.4.0` badge, **`Test`** button (press + 90 ms release), master enable pill switch, and honest status banner (`Active`, `Muted`, `Auto-muted · Mic`, `Paused · <exe>`, or audio/hook/hotkey/save errors with full hover tooltips).
+- **`Play` tab**: live telemetry (key group, `DOWN`/`UP`, 4-bar animated velocity meter, active voice count), continuous **Volume** + quick-mute icon, **`Thock ↔ Clack`** tone slider, **Upstroke Release** toggle & volume, **Typing Demo Studio** (preview a phrase or compare all packs), and **Sound Pack Picker** with live search, category chips (`All`, `Clicky`, `Tactile`, `Linear`, `Vintage`, `Custom`), **`+ Import…`**, **`▶`** preview, and custom-pack removal.
 - **`Feel` tab**: **Adaptive Cadence** vs **Fixed Medium** velocity mode, **Sensitivity**, **Spatial Stereo Keyboard** + width, **Natural Pitch Variation**, **Room Reverb** (`0%–25%`), **Play Modifier Keys**, and **Play Held-Key Repeat**.
 - **`Rules` tab**: **Auto-Mute When Mic Active**, live **Global Mute Hotkey (`Ctrl+Shift+M`)** toggle, **Excluded Apps** picker (`+ Add App` from running apps or `Browse .exe…`), **Launch at Login**, **Zero Keystroke Logging** badge, in-app **Licenses & Credits…** modal, **Open Config**, **Open Packs**, and **Quit Klickr**.
 - **Tray shortcuts**: Left-click toggles the popover · Double-click or Middle-click toggles Mute · Right-click opens the quick Win32 context menu.
 
 > **Windows 11 Tray Tip**: Windows 11 hides new tray icons inside the **`^`** overflow chevron beside the clock by default. Click **`^`** and drag the Klickr icon onto the taskbar for one-click access.
 
-> **SmartScreen Notice**: Release builds are currently unsigned, so Windows SmartScreen may show *"Windows protected your PC"* on first run. Click **More info → Run anyway**, or install via `install.ps1` which verifies the `SHA256SUMS.txt` checksum before launching.
+> **First run** — Extract the entire ZIP and keep the `SoundPacks` folder next to `klickr.exe`. Check the downloaded file's publisher and the SHA-256 on GitHub. Windows may warn about unsigned or unfamiliar builds. If in doubt, stop and verify the release.
 
 ---
 
@@ -51,7 +51,7 @@ Click the Klickr tray icon (left-click) to open the native `368×616` Windows 11
 Klickr for Windows is **100% local and offline** with **zero keystroke logging**:
 
 - The `WH_KEYBOARD_LL` hook is strictly listen-only (always calls `CallNextHookEx`) and ignores software-injected keystrokes (`LLKHF_INJECTED`).
-- No characters, text buffers, passwords, or keystroke histories are recorded, written to disk, or transmitted anywhere.
+- Global typing is never logged or uploaded. Demo text you enter into the player stays in memory. Windows password fields can still make sounds. Add sensitive apps under **Rules** or mute with **Ctrl+Shift+M**.
 - Microphone activity detection is read-only against `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone` (and `\NonPackaged`) checking `LastUsedTimeStart > 0 && LastUsedTimeStop == 0`; it never requests microphone recording permission or captures audio.
 
 ---

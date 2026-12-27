@@ -671,7 +671,7 @@ impl KlickrApp {
     fn render_top_chrome(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, dirty: &mut bool) {
         let t = self.theme;
 
-        // Clean native-feel frameless title bar: [Icon] Klickr v2.3.0  <drag>  [Pin] [—] [×]
+        // Clean native-feel frameless title bar: [Icon] Klickr + version  <drag>  [Pin] [—] [×]
         let bar_h = 26.0;
         let controls_w = 78.0;
         ui.horizontal(|ui| {
@@ -869,7 +869,7 @@ impl KlickrApp {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(
-                                            "Tip: Klickr lives in your system tray. Use × to hide to tray, — to minimize, Pin to keep on top, or Ctrl+Shift+M to mute.",
+                                            "Klickr plays key presses locally. Password fields can make sounds too. Mute with Ctrl+Shift+M or exclude apps in Rules. Close to hide in the tray.",
                                         )
                                         .size(11.0)
                                         .color(t.text_primary),
@@ -3407,7 +3407,7 @@ impl KlickrApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "100% local & offline. No characters, passwords, or audio ever leave your PC.",
+                                    "Typing sounds stay on this PC. Password fields can still make sounds. Mute or exclude sensitive apps.",
                                 )
                                 .size(10.5)
                                 .color(t.text_secondary),

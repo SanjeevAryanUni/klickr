@@ -10,7 +10,8 @@ Reuses the pure-Rust core library (`KlickrWindows/src/{config,dsp,keygroup,pack,
 
 Klickr for Linux is **100% local and offline**:
 
-- Opens `/dev/input/event*` strictly **read-only** via `Device::open` and **never calls `grab()`** — every keystroke passes straight through to your Wayland compositor or X11 session untouched.
+- Opens `/dev/input/event*` strictly **read-only** via `File` and `Device::from_fd` and **never calls `grab()`** — every keystroke passes straight through to your Wayland compositor or X11 session untouched.
+- **Sensitive fields** — Linux cannot identify password fields or exclude specific apps. Mute with `Ctrl+Shift+M` before entering private information.
 - **Zero keystroke logging**: no characters, text buffers, passwords, key names, or typing histories are recorded, printed, written to disk, or transmitted anywhere.
 - Mouse buttons (`BTN_LEFT`, etc.), media keys, and power buttons are ignored.
 - Microphone auto-mute is **read-only**: checks `/proc/asound/card*/pcm*c/sub*/status` (`state: RUNNING`) and PipeWire `wpctl status` active capture streams without ever opening a recording device.
@@ -61,7 +62,7 @@ Verify everything with:
 ./KlickrLinux/target/release/klickr --doctor
 ```
 
-> **Note:** Membership in the `input` group grants read access to all input event devices in Linux. Only add your user if you are comfortable with that standard trade-off for Wayland keyboard utilities.
+> **Note:** Membership in the `input` group can give every program running as your user broad access to input devices. Prefer a keyboard-only read permission from your administrator where available.
 
 ---
 

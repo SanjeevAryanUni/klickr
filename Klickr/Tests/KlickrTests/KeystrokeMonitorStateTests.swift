@@ -106,6 +106,22 @@ final class KeystrokeMonitorStateTests: XCTestCase {
         XCTAssertEqual(offAgain, KeyEventDecision(phase: .press, shouldPlay: true, isRepeat: false))
     }
 
+    func testSetupAppearsOnceOnlyWhenNeeded() {
+        for flags in 0..<16 {
+            XCTAssertEqual(AppDelegate.shouldPresentSetup(
+                enabled: flags & 1 != 0, alreadyShown: flags & 2 != 0,
+                hasTap: flags & 4 != 0, inputMonitoring: flags & 8 != 0
+            ), flags == 1)
+        }
+    }
+
+    func testNoGlobalListenerAttemptBeforePermission() {
+        XCTAssertFalse(KeystrokeMonitor.canAttemptListening(accessibility: false, inputMonitoring: false))
+        XCTAssertTrue(KeystrokeMonitor.canAttemptListening(accessibility: false, inputMonitoring: true))
+        XCTAssertTrue(KeystrokeMonitor.canAttemptListening(accessibility: true, inputMonitoring: false))
+        XCTAssertTrue(KeystrokeMonitor.canAttemptListening(accessibility: true, inputMonitoring: true))
+    }
+
     func testIsExcludedAppMatching() {
         let list = ["com.apple.Terminal", "us.zoom.xos"]
         XCTAssertTrue(KeystrokeMonitor.isExcludedApp(bundleId: "com.apple.Terminal", excludedBundleIds: list))

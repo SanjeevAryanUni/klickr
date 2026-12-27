@@ -1,6 +1,5 @@
 # Homebrew Cask for Klickr.
-# Status: manifest ready, NOT yet submitted to homebrew-cask or a tap.
-# Until then: brew install --cask ./packaging/homebrew/klickr.rb
+# Packaging snapshot. Regenerate with scripts/release_manifests.py after building.
 cask "klickr" do
   version "2.3.0"
   sha256 "5a0442714302ab5a703844c2975d40eaaabc29007dd5a5d8ad1bcbabe4a2b2c1"
@@ -15,14 +14,14 @@ cask "klickr" do
     strategy :github_latest
   end
 
+  depends_on macos: ">= :ventura"
   app "Klickr.app"
 
   caveats <<~EOS
-    Klickr needs Accessibility and Input Monitoring permission:
-      System Settings -> Privacy & Security -> Accessibility -> enable Klickr
-      System Settings -> Privacy & Security -> Input Monitoring -> enable Klickr
-    Current GitHub Release builds are ad-hoc signed, so macOS may require
-    re-enabling those permissions after an upgrade.
+    Open the menu bar icon and click Test to preview a sound.
+    For global typing, enable Klickr in System Settings > Privacy & Security >
+    Input Monitoring. After an upgrade you may need to grant access again.
+    Check the release notes for signing status before opening Klickr.
   EOS
 
   zap trash: [

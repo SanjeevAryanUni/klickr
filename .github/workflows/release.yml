@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: ["release/**"]
     tags:
       - "v*"
   workflow_dispatch:
@@ -70,7 +71,11 @@ jobs:
           echo "asset_version=${ASSET_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Validate shell scripts
-        run: bash -n install.sh packaging/build_rpm.sh scripts/build_app.sh
+        run: |
+          for script in install.sh packaging/build_rpm.sh scripts/build_app.sh; do
+            bash -n "$script"
+          done
+          shellcheck -S warning install.sh packaging/build_rpm.sh
 
   build-macos:
     runs-on: macos-15
@@ -107,6 +112,7 @@ jobs:
           codesign --verify --deep --strict -vv Klickr.app
 
       - name: Check optional Apple Developer ID secrets
+        if: startsWith(github.ref, 'refs/tags/v')
         id: signing
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
@@ -115,6 +121,11 @@ jobs:
           if [[ -n "${APPLE_CERTIFICATE_P12}" && -n "${APPLE_NOTARY_KEY}" ]]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
+            if [[ -n "${APPLE_CERTIFICATE_P12}" || -n "${APPLE_NOTARY_KEY}" ]]; then
+              echo "::error::Incomplete Apple signing configuration."
+              exit 1
+            fi
+            echo "::warning::No Developer ID credentials. macOS build is ad-hoc signed."
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -228,12 +239,45 @@ jobs:
       - name: Run unit tests
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --manifest-path KlickrWindows/Cargo.toml
+        run: |
+          cargo fmt --manifest-path KlickrWindows/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path KlickrWindows/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path KlickrWindows/Cargo.toml
 
       - name: Build release binary
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --release --manifest-path KlickrWindows/Cargo.toml
+        run: cargo build --locked --release --manifest-path KlickrWindows/Cargo.toml
+
+      - name: Check PowerShell installer syntax
+        shell: pwsh
+        run: |
+          $tokens = $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "install.ps1").Path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors -join "`n") }
+
+      - name: Sign and verify Windows executable when configured
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if (!$env:CERTIFICATE -and !$env:PASSWORD) {
+            Write-Warning 'No Authenticode credentials. Windows build is unsigned.'
+            exit 0
+          }
+          if (!$env:CERTIFICATE -or !$env:PASSWORD) { throw 'Incomplete Windows signing configuration' }
+          $path = (Resolve-Path 'KlickrWindows/target/release/klickr.exe').Path
+          $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet
+          $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            [Convert]::FromBase64String($env:CERTIFICATE), $env:PASSWORD, $flags)
+          try {
+            $result = Set-AuthenticodeSignature -FilePath $path -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+            if ($result.Status -ne 'Valid' -or !$result.TimeStamperCertificate) { throw 'Windows signing or timestamp failed' }
+            if ((Get-AuthenticodeSignature -FilePath $path).Status -ne 'Valid') { throw 'Invalid Windows signature' }
+          } finally { $cert.Dispose() }
 
       - name: Package Klickr-Windows-x64.zip
         shell: pwsh
@@ -280,12 +324,15 @@ jobs:
       - name: Run unit tests
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --manifest-path KlickrLinux/Cargo.toml
+        run: |
+          cargo fmt --manifest-path KlickrLinux/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path KlickrLinux/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path KlickrLinux/Cargo.toml
 
       - name: Build release binary
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --release --manifest-path KlickrLinux/Cargo.toml
+        run: cargo build --locked --release --manifest-path KlickrLinux/Cargo.toml
 
       - name: Package klickr-linux-x86_64.tar.gz
         run: |
@@ -350,12 +397,15 @@ jobs:
       - name: Run unit tests
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --manifest-path KlickrLinux/Cargo.toml
+        run: |
+          cargo fmt --manifest-path KlickrLinux/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path KlickrLinux/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path KlickrLinux/Cargo.toml
 
       - name: Build release binary
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --release --manifest-path KlickrLinux/Cargo.toml
+        run: cargo build --locked --release --manifest-path KlickrLinux/Cargo.toml
 
       - name: Package klickr-linux-aarch64.tar.gz
         run: |
@@ -435,13 +485,30 @@ jobs:
             fi
           done
 
-          if [[ "${#FILES[@]}" -eq 0 ]]; then
-            echo "::error::No release assets found to checksum."
+          if [[ "${#FILES[@]}" -lt 6 ]]; then
+            echo "::error::Missing release assets."
             exit 1
           fi
 
           sha256sum "${FILES[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Generate verified package-manager submissions
+        if: ${{ !contains(needs.version-check.outputs.raw_version, '-') }}
+        env:
+          VERSION: ${{ needs.version-check.outputs.raw_version }}
+        run: |
+          python3 scripts/release_manifests.py "$VERSION" release-assets dist/manifests
+          (cd release-assets && sha256sum --check SHA256SUMS.txt)
+
+      - name: Upload package-manager submissions
+        if: ${{ !contains(needs.version-check.outputs.raw_version, '-') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: klickr-manifests
+          path: dist/manifests/
+          include-hidden-files: true
+          if-no-files-found: error
 
       - name: Extract release notes from CHANGELOG.md
         id: notes
@@ -488,6 +555,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body_path: release-notes.md
           files: |
             release-assets/Klickr-macOS-universal.*
@@ -502,6 +570,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: |
             release-assets/Klickr-macOS-universal.*
