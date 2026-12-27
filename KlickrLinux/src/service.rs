@@ -416,7 +416,7 @@ pub(crate) fn run_command_with_timeout(
             .saturating_duration_since(now)
             .as_millis()
             .min(i32::MAX as u128) as i32;
-        let wait_ms = remaining_ms.min(COMMAND_POLL_STEP_MS).max(1);
+        let wait_ms = remaining_ms.clamp(1, COMMAND_POLL_STEP_MS);
 
         let mut fds = [
             libc::pollfd {

@@ -150,7 +150,7 @@ struct StopPipe {
 
 impl StopPipe {
     fn new() -> std::io::Result<Self> {
-        let mut fds = [0 as libc::c_int; 2];
+        let mut fds: [libc::c_int; 2] = [0; 2];
         // SAFETY: `fds` is a valid 2-element writable array; pipe2 sets O_CLOEXEC | O_NONBLOCK atomically.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
             return Err(std::io::Error::last_os_error());
