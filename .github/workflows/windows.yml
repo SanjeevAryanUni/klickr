@@ -8,14 +8,13 @@ on:
       - "Klickr/Sources/KlickrCore/Resources/SoundPacks/**"
       - "install.ps1"
       - ".github/workflows/windows.yml"
+  # A required check must report a result even on documentation-only PRs.
   pull_request:
     branches: [main]
-    paths:
-      - "KlickrWindows/**"
-      - "Klickr/Sources/KlickrCore/Resources/SoundPacks/**"
-      - "install.ps1"
-      - ".github/workflows/windows.yml"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-windows:

@@ -9,8 +9,7 @@ Contributions, bug reports, and cleanly licensed sound packs are warmly welcome!
 - **Build & test**:
   ```bash
   python3 scripts/build_soundpacks.py --verify-only
-  cd Klickr && swift build -c release -Xswiftc -strict-concurrency=complete
-  cd Klickr && swift test
+  (cd Klickr && swift build -c release -Xswiftc -strict-concurrency=complete && swift test)
   ```
 - **Bundle locally**:
   ```bash
@@ -35,6 +34,12 @@ Contributions, bug reports, and cleanly licensed sound packs are warmly welcome!
   RUSTFLAGS="-D warnings" cargo build --release --manifest-path KlickrLinux/Cargo.toml
   ./packaging/build_rpm.sh --arch "$(uname -m)"
   ```
+
+## Working with main
+
+Open a pull request from a branch or fork into `main`. GitHub runs the macOS (`build-and-test`), Windows (`build-windows`) and Linux (`build-linux`) checks on every pull request. Wait for all three to pass before merging. A second reviewer is optional.
+
+If a change affects the audio samples, manifests or licenses, regenerate the offline sampler with `python3 scripts/build_preview.py` and commit the updated `docs/packs.js`. Try the generated `dist/Klickr-preview.html` locally.
 
 ## Pull Request Checklist
 

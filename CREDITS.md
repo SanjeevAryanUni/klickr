@@ -2,6 +2,8 @@
 
 All sound packs shipped with Klickr are built from real, open-license keyboard and typewriter recordings—no synthetic sine-wave generators and no unlicensed/proprietary profiles. Every pack directory inside `Klickr/Sources/KlickrCore/Resources/SoundPacks/<id>/` contains its verbatim `LICENSE` file and a Schema v2 `manifest.json` recording its exact author, license, and upstream URL.
 
+The [six-second README comparison](docs/media/compare.mp3) plays the same pattern using 1960s Typewriter (Spring_Tide, CC0), Cherry MX Blue and Holy Panda (Thomas Lai, MIT). The clips use the bundled recordings with adjusted levels and stereo placement. The keyboard illustrations show the three packs in playback order.
+
 To rebuild and verify the entire library from upstream sources:
 
 ```bash

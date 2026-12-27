@@ -12,18 +12,13 @@ on:
       - "packaging/**"
       - "install.sh"
       - ".github/workflows/linux.yml"
+  # A required check must report a result even on documentation-only PRs.
   pull_request:
     branches: [main]
-    paths:
-      - "KlickrLinux/**"
-      - "KlickrWindows/src/*.rs"
-      - "KlickrWindows/Cargo.toml"
-      - "KlickrWindows/build.rs"
-      - "Klickr/Sources/KlickrCore/Resources/SoundPacks/**"
-      - "packaging/**"
-      - "install.sh"
-      - ".github/workflows/linux.yml"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-linux:
@@ -49,7 +44,7 @@ jobs:
           workspaces: KlickrLinux
 
       - name: Validate shell scripts
-        run: bash -n install.sh packaging/build_rpm.sh
+        run: bash -n install.sh && bash -n packaging/build_rpm.sh
 
       - name: Lint shell scripts
         run: shellcheck -S warning install.sh packaging/build_rpm.sh
