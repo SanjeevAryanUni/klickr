@@ -284,6 +284,7 @@ pub(crate) struct CommandOutput {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug)]
 pub(crate) enum RunCommandError {
     Spawn(std::io::Error),
     Timeout,
