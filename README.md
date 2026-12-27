@@ -6,7 +6,6 @@
 Mechanical keyboard and typewriter sounds for macOS, Windows and Linux. Free and open source.</p>
 
 <p align="center">
-  <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest"><img src="https://img.shields.io/github/v/release/SanjeevAryanUni/klickr?label=release" alt="Latest release"></a>
   <a href="https://github.com/SanjeevAryanUni/klickr/actions/workflows/ci.yml"><img src="https://github.com/SanjeevAryanUni/klickr/actions/workflows/ci.yml/badge.svg?branch=main" alt="macOS build and tests"></a>
   <a href="https://github.com/SanjeevAryanUni/klickr/actions/workflows/windows.yml"><img src="https://github.com/SanjeevAryanUni/klickr/actions/workflows/windows.yml/badge.svg?branch=main" alt="Windows build and tests"></a>
   <a href="https://github.com/SanjeevAryanUni/klickr/actions/workflows/linux.yml"><img src="https://github.com/SanjeevAryanUni/klickr/actions/workflows/linux.yml/badge.svg?branch=main" alt="Linux build and tests"></a>
@@ -18,24 +17,24 @@ Mechanical keyboard and typewriter sounds for macOS, Windows and Linux. Free and
 
 <p align="center"><strong><a href="https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/docs/media/compare.mp3">Hear the six-second comparison</a> · <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-preview.html">Try all 14 sounds offline</a></strong></p>
 
-**Start with the sampler.** Download <code>Klickr-preview.html</code>, open it in your browser and pick a pack. Tap a key or press **Play** to hear the same pattern go from soft to firm. The sampler works without installing the app or granting keyboard access.
+**Start with the sampler.** Download `Klickr-preview.html`, open it in your browser and pick a pack. Tap individual keys or press **Play** to hear a pattern go from soft to firm. The sampler works without installing the app or granting keyboard access.
 
 **On your desktop**, Klickr plays sounds as you type in other apps. It can follow your typing rhythm or play at a steady level. On supported Apple Silicon MacBooks, it can also use the vibrations from a tap to estimate how hard you pressed.
 
 ## Download Klickr
 
-<p align="center">
-  <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-macOS-universal.zip"><img alt="Download for macOS" src="https://img.shields.io/badge/%E2%86%93_macOS-Universal-242624?style=for-the-badge"></a>
-  <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-Windows-x64.zip"><img alt="Download for Windows" src="https://img.shields.io/badge/%E2%86%93_Windows-x64-1769ab?style=for-the-badge"></a>
-  <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/klickr-linux-x86_64.tar.gz"><img alt="Download for Linux x64" src="https://img.shields.io/badge/%E2%86%93_Linux-x64-994128?style=for-the-badge"></a>
-  <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/klickr-linux-aarch64.tar.gz"><img alt="Download for Linux ARM64" src="https://img.shields.io/badge/%E2%86%93_Linux-ARM64-994128?style=for-the-badge"></a>
-</p>
+| Platform | Download the latest release |
+| --- | --- |
+| macOS 13+ | [Universal ZIP for Apple Silicon and Intel](https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-macOS-universal.zip) |
+| Windows 10 and 11 | [Windows x64 ZIP](https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-Windows-x64.zip) |
+| Linux | [x64 tar.gz](https://github.com/SanjeevAryanUni/klickr/releases/latest/download/klickr-linux-x86_64.tar.gz) · [ARM64 tar.gz](https://github.com/SanjeevAryanUni/klickr/releases/latest/download/klickr-linux-aarch64.tar.gz) |
+| Fedora | [x64 and ARM64 RPMs](https://github.com/SanjeevAryanUni/klickr/releases/latest) |
 
-<p align="center"><a href="https://github.com/SanjeevAryanUni/klickr/releases/latest">Latest release, Fedora RPMs and checksums</a> · <a href="https://github.com/SanjeevAryanUni/klickr/raw/refs/heads/main/docs/media/demo.mp3">Hear the 18-second sample</a> · <a href="CHANGELOG.md">What's new</a></p>
+[Release notes and checksums](https://github.com/SanjeevAryanUni/klickr/releases/latest) · [What's new](CHANGELOG.md) · [Hear the 18-second demo](https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/docs/media/demo.mp3)
 
-## Before you install
+## First launch and permissions
 
-The buttons above download the latest stable release. In [v2.4.0](https://github.com/SanjeevAryanUni/klickr/releases/tag/v2.4.0), the macOS app is ad-hoc signed and the Windows executable is unsigned. You may see a publisher warning. If you are unsure, stop and check the release notes and checksums.
+In [v2.4.0](https://github.com/SanjeevAryanUni/klickr/releases/tag/v2.4.0), the macOS app is ad-hoc signed and the Windows executable is unsigned. You may see a publisher warning. If you are unsure, stop and check the release notes and checksums.
 
 Klickr needs keyboard access to play sounds while you use other apps. It processes presses locally without saving or uploading what you type. People nearby can hear your typing rhythm. **Mute before typing secrets.** Only macOS pauses automatically when Secure Input is active, and some password fields leave it off. You can exclude sensitive apps on macOS and Windows. [Read the privacy and signing details](SECURITY.md).
 
