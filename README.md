@@ -2,8 +2,27 @@
 
 <h1 align="center">Klickr</h1>
 
-<p align="center"><strong>Give your keyboard a sound you love.</strong><br>
-14 recorded switch packs for macOS, Windows and Linux. Free and open source.</p>
+<p align="center"><strong>One keyboard. 14 sounds.</strong><br>
+Mechanical keyboard and typewriter sounds for macOS, Windows and Linux. Free and open source.</p>
+
+<p align="center">
+  <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest"><img src="https://img.shields.io/github/v/release/SanjeevAryanUni/klickr?label=release" alt="Latest release"></a>
+  <a href="https://github.com/SanjeevAryanUni/klickr/actions/workflows/ci.yml"><img src="https://github.com/SanjeevAryanUni/klickr/actions/workflows/ci.yml/badge.svg?branch=main" alt="macOS build and tests"></a>
+  <a href="https://github.com/SanjeevAryanUni/klickr/actions/workflows/windows.yml"><img src="https://github.com/SanjeevAryanUni/klickr/actions/workflows/windows.yml/badge.svg?branch=main" alt="Windows build and tests"></a>
+  <a href="https://github.com/SanjeevAryanUni/klickr/actions/workflows/linux.yml"><img src="https://github.com/SanjeevAryanUni/klickr/actions/workflows/linux.yml/badge.svg?branch=main" alt="Linux build and tests"></a>
+</p>
+
+<p align="center">
+  <a href="https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/docs/media/compare.mp3"><img width="960" src="docs/media/switches.webp" alt="Hear the same six keys on a 1960s Typewriter, Cherry MX Blue and Holy Panda"></a>
+</p>
+
+<p align="center"><strong><a href="https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/docs/media/compare.mp3">Hear the six-second comparison</a> · <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-preview.html">Try all 14 sounds offline</a></strong></p>
+
+**Start with the sampler.** Download <code>Klickr-preview.html</code>, open it in your browser and pick a pack. Tap a key or press **Play** to hear the same pattern go from soft to firm. The sampler works without installing the app or granting keyboard access.
+
+**On your desktop**, Klickr plays sounds as you type in other apps. It can follow your typing rhythm or play at a steady level. On supported Apple Silicon MacBooks, it can also use the vibrations from a tap to estimate how hard you pressed.
+
+## Download Klickr
 
 <p align="center">
   <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-macOS-universal.zip"><img alt="Download for macOS" src="https://img.shields.io/badge/%E2%86%93_macOS-Universal-242624?style=for-the-badge"></a>
@@ -14,19 +33,11 @@
 
 <p align="center"><a href="https://github.com/SanjeevAryanUni/klickr/releases/latest">Latest release, Fedora RPMs and checksums</a> · <a href="https://github.com/SanjeevAryanUni/klickr/raw/refs/heads/main/docs/media/demo.mp3">Hear the 18-second sample</a> · <a href="CHANGELOG.md">What's new</a></p>
 
-Try a soft tap, then type a little harder. On supported Apple Silicon MacBooks, Klickr uses the vibration of the laptop to estimate each impact. On other keyboards, it can follow your typing rhythm or play at a steady level.
-
-**Listen before installing.** [Download the offline sampler](https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-preview.html) and open `Klickr-preview.html` in a browser. Tap the on-screen keys to compare the packs. The sampler works offline without keyboard access. The [audio demo](docs/media/demo.mp3) mixes real samples from Holy Panda, Cherry MX Blue and Topre.
-
-<p align="center"><img src="docs/media/demo.webp" alt="Klickr sound packs and typing dynamics" width="840"></p>
-
 ## Before you install
 
-The buttons above always point to the latest **published** version. Check the release number if you are browsing a development branch. The setup guide below covers 2.4.0.
+The buttons above download the latest stable release. In [v2.4.0](https://github.com/SanjeevAryanUni/klickr/releases/tag/v2.4.0), the macOS app is ad-hoc signed and the Windows executable is unsigned. You may see a publisher warning. If you are unsure, stop and check the release notes and checksums.
 
 Klickr needs keyboard access to play sounds while you use other apps. It processes presses locally without saving or uploading what you type. People nearby can hear your typing rhythm. **Mute before typing secrets.** Only macOS pauses automatically when Secure Input is active, and some password fields leave it off. You can exclude sensitive apps on macOS and Windows. [Read the privacy and signing details](SECURITY.md).
-
-Verify the publisher and review the signing status in the release notes. Some macOS builds use ad-hoc signing and some Windows builds are unsigned. If a system warning leaves you unsure, stop and verify the download.
 
 | Platform | First steps | Mute |
 | --- | --- | --- |
@@ -53,6 +64,8 @@ For manual installs, quit Klickr and remove the extracted app or folder. Disable
 
 ## Inside Klickr
 
+<p align="center"><img src="docs/media/demo.webp" alt="Klickr sound packs and typing dynamics" width="840"></p>
+
 **Mac** · Choose a switch, tune the tone and see the impact meter respond as you type.
 
 <p><img src="docs/media/macos-ui.webp" width="49%" alt="macOS sound pack picker and controls"> <img src="docs/media/sensor-slam.webp" width="49%" alt="Apple Silicon impact meter showing a firm strike"></p>
@@ -63,10 +76,10 @@ For manual installs, quit Klickr and remove the extracted app or folder. Disable
 
 **Linux** · Use the CLI to control playback. Try `klickr --list-packs`, `klickr --pack holy-panda` and `klickr --volume 65`. Add a user service with `klickr --install-service` after verifying audio and keyboard access.
 
-## Detailed Feature & Platform Matrix
+## Platform comparison
 
 <details>
-<summary>Expand velocity mode comparison and full macOS vs Windows vs Linux parity table</summary>
+<summary>Compare sound modes and platform features</summary>
 
 ### Velocity Modes
 
@@ -204,6 +217,12 @@ klickr/
 </details>
 
 ---
+
+## Feedback and contributions
+
+[Report a bug](https://github.com/SanjeevAryanUni/klickr/issues/new?template=bug_report.yml) with your OS, version and steps to reproduce. Leave out private text and personal information. Use the [security policy](SECURITY.md) for sensitive reports.
+
+Have a favorite keyboard recording? [Suggest a sound pack](https://github.com/SanjeevAryanUni/klickr/issues/new?template=sound_pack_request.yml) with its original source and license, or [contribute a change](CONTRIBUTING.md).
 
 ## Licensing & Credits
 

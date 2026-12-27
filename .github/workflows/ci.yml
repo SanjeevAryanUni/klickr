@@ -3,9 +3,13 @@ name: CI
 on:
   push:
     branches: [main]
+  # A required check must report a result even on documentation-only PRs.
   pull_request:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
@@ -19,6 +23,11 @@ jobs:
 
       - name: Verify sound packs
         run: python3 scripts/build_soundpacks.py --verify-only
+
+      - name: Check offline sampler against the bundled recordings
+        run: |
+          python3 scripts/build_preview.py
+          git diff --exit-code -- docs/packs.js
 
       - name: Build (Release, strict concurrency)
         working-directory: Klickr
