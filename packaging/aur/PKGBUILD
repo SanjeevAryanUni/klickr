@@ -1,7 +1,7 @@
 # AUR package for Klickr (prebuilt binary). Status: ready, NOT yet
 # submitted to the AUR. Local test: cd packaging/aur && makepkg -si
 pkgname=klickr-bin
-pkgver=2.3.0
+pkgver=2.4.0
 pkgrel=1
 pkgdesc="Velocity-sensitive mechanical keyboard acoustics (prebuilt binary)"
 arch=('x86_64' 'aarch64')
@@ -14,8 +14,8 @@ provides=('klickr')
 conflicts=('klickr')
 source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::https://github.com/SanjeevAryanUni/klickr/releases/download/v$pkgver/klickr-linux-x86_64.tar.gz")
 source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::https://github.com/SanjeevAryanUni/klickr/releases/download/v$pkgver/klickr-linux-aarch64.tar.gz")
-sha256sums_x86_64=('2bb528b7a95d8a24c2d8abf9a8a3940c36ac335f7296baa76443b273c1194a00')
-sha256sums_aarch64=('f9ef9a3b79de44c0d40b7d681e06ad229e60f870ab3a0892f43971bc05f70860')
+sha256sums_x86_64=('ca337adce822515375146132ce1288b234ad0f8d020d2f002305f825ce90ef24')
+sha256sums_aarch64=('4d38f2b0355705fba4bcc2ae855277f2b55a742e40b6b2e4f6c6355b115c01eb')
 
 package() {
     install -Dm755 "$srcdir/klickr" "$pkgdir/usr/bin/klickr"

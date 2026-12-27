@@ -1,8 +1,8 @@
 # Homebrew Cask for Klickr.
 # Packaging snapshot. Regenerate with scripts/release_manifests.py after building.
 cask "klickr" do
-  version "2.3.0"
-  sha256 "5a0442714302ab5a703844c2975d40eaaabc29007dd5a5d8ad1bcbabe4a2b2c1"
+  version "2.4.0"
+  sha256 "f48615024326cbc44197f30ed4fba92229eb1546db48b274682199d8af23256f"
 
   url "https://github.com/SanjeevAryanUni/klickr/releases/download/v#{version}/Klickr-macOS-universal.zip"
   name "Klickr"

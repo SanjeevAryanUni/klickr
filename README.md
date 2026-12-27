@@ -16,7 +16,7 @@
 
 Try a soft tap, then type a little harder. On supported Apple Silicon MacBooks, Klickr uses the vibration of the laptop to estimate each impact. On other keyboards, it can follow your typing rhythm or play at a steady level.
 
-**Listen before installing.** Starting with v2.4.0, download `Klickr-preview.html` from [Releases](https://github.com/SanjeevAryanUni/klickr/releases) and open it in a browser. Tap the on-screen keys to compare the packs. The sampler works offline without keyboard access. The [audio demo](docs/media/demo.mp3) mixes real samples from Holy Panda, Cherry MX Blue and Topre.
+**Listen before installing.** [Download the offline sampler](https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-preview.html) and open `Klickr-preview.html` in a browser. Tap the on-screen keys to compare the packs. The sampler works offline without keyboard access. The [audio demo](docs/media/demo.mp3) mixes real samples from Holy Panda, Cherry MX Blue and Topre.
 
 <p align="center"><img src="docs/media/demo.webp" alt="Klickr sound packs and typing dynamics" width="840"></p>
 
@@ -41,7 +41,7 @@ Verify the publisher and review the signing status in the release notes. Some ma
 <details>
 <summary>Package managers, installer scripts, verification and removal</summary>
 
-The [Homebrew tap](https://github.com/SanjeevAryanUni/homebrew-klickr) can lag behind Releases. Check `brew info --cask SanjeevAryanUni/klickr/klickr` before installing with `brew install --cask SanjeevAryanUni/klickr/klickr`. Check [WinGet submission status](https://github.com/microsoft/winget-pkgs/pull/518024) before using WinGet. The packaging folder contains the last submitted or prepared manifests. The release workflow generates new ones from the actual archives.
+On macOS, install from the [Homebrew tap](https://github.com/SanjeevAryanUni/homebrew-klickr) with `brew install --cask SanjeevAryanUni/klickr/klickr`. For Windows, use the ZIP above while the [initial WinGet submission](https://github.com/microsoft/winget-pkgs/pull/518024) is under review. The [packaging folder](packaging) contains manifests generated from the published archives. A manifest here does not imply that a package manager has accepted it.
 
 For scripted installation, download and inspect `install.sh` or `install.ps1` from the Git tag matching your release. Run the saved script using `bash install.sh` or `.\install.ps1`. Both default to their embedded version and verify SHA-256 before replacing files. Use `--latest` or `-Latest` to request the newest build. The macOS script needs write access to Applications. Use `bash install.sh --uninstall` or `.\install.ps1 -Uninstall` to reverse a scripted install.
 

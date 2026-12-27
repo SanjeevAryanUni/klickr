@@ -4,7 +4,7 @@ All notable changes to **Klickr** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.4.0]
+## [2.4.0] - 2026-12-27
 
 ### Getting started
 - **Listen first** — Download `Klickr-preview.html` and open it in a browser. Try all 14 packs offline without granting keyboard access.
