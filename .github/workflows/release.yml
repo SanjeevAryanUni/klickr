@@ -113,6 +113,9 @@ jobs:
           done
           codesign --verify --deep --strict -vv Klickr.app
 
+      - name: Test the installer in a temporary directory
+        run: python3 scripts/test_macos_install.py
+
       - name: Check optional Apple Developer ID secrets
         if: startsWith(github.ref, 'refs/tags/v')
         id: signing
@@ -297,6 +300,14 @@ jobs:
           Copy-Item "KlickrWindows/README.md" -Destination "$stage/README.md"
           Compress-Archive -Path "$stage/*" -DestinationPath "Klickr-Windows-x64.zip" -Force
 
+      - name: Verify extracted Windows bundle
+        shell: pwsh
+        run: |
+          Expand-Archive -LiteralPath Klickr-Windows-x64.zip -DestinationPath check-windows
+          if (!(Test-Path 'check-windows/klickr.exe')) { throw 'Missing executable' }
+          if (@(Get-ChildItem check-windows/SoundPacks -Recurse -Filter manifest.json).Count -ne 14) { throw 'Missing sound packs' }
+          if (@(Get-ChildItem check-windows/SoundPacks -Recurse -Filter '*.wav').Count -ne 190) { throw 'Missing WAVs' }
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -349,6 +360,16 @@ jobs:
           cp CREDITS.md LICENSE dist-linux/
           cp KlickrLinux/README.md dist-linux/README.md
           tar -C dist-linux -czf klickr-linux-x86_64.tar.gz klickr SoundPacks CREDITS.md LICENSE README.md
+
+      - name: Smoke-test the extracted Linux CLI
+        run: |
+          scratch="$(mktemp -d)"
+          tar -xzf klickr-linux-x86_64.tar.gz -C "$scratch"
+          cd "$scratch"
+          ./klickr --list-packs > packs.txt
+          test "$(wc -l < packs.txt)" -eq 14
+          grep -F 'holy-panda' packs.txt
+          test "$(find SoundPacks -name '*.wav' | wc -l)" -eq 190
 
       - name: Build and verify x86_64 RPM package
         env:
@@ -422,6 +443,16 @@ jobs:
           cp CREDITS.md LICENSE dist-linux/
           cp KlickrLinux/README.md dist-linux/README.md
           tar -C dist-linux -czf klickr-linux-aarch64.tar.gz klickr SoundPacks CREDITS.md LICENSE README.md
+
+      - name: Smoke-test the extracted Linux CLI
+        run: |
+          scratch="$(mktemp -d)"
+          tar -xzf klickr-linux-aarch64.tar.gz -C "$scratch"
+          cd "$scratch"
+          ./klickr --list-packs > packs.txt
+          test "$(wc -l < packs.txt)" -eq 14
+          grep -F 'holy-panda' packs.txt
+          test "$(find SoundPacks -name '*.wav' | wc -l)" -eq 190
 
       - name: Build and verify aarch64 RPM package
         env:

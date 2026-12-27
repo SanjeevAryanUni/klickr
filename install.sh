@@ -340,7 +340,8 @@ install_macos() {
         echo "Error: Invalid app signature. Your existing installation was left untouched." >&2
         exit 1
     fi
-    if codesign -dv "$staging_app" 2>&1 | grep -q 'Signature=adhoc'; then
+    # Read the complete output. An early grep exit can cause SIGPIPE under pipefail.
+    if codesign -dv "$staging_app" 2>&1 | grep -F 'Signature=adhoc' >/dev/null; then
         echo "This build is ad-hoc signed. macOS cannot verify the developer." >&2
         echo "Review the release and its provenance before opening the app." >&2
     fi
@@ -362,7 +363,6 @@ install_macos() {
     fi
 
     echo "Installed Klickr to ${dest_app}."
-
 
     cat <<'EOF'
 
