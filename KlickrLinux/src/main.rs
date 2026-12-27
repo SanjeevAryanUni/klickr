@@ -800,11 +800,14 @@ fn run_doctor(cfg: &AppConfig) {
     println!(
         "input group: {}",
         if report.in_input_group {
-            "yes (ok)"
+            "yes (broad device access)"
         } else {
-            "no — run: sudo usermod -aG input \"$USER\" and log out/in"
+            "no (unnecessary if a keyboard is already readable)"
         }
     );
+    if report.keyboard_devices == 0 && report.denied_nodes > 0 {
+        println!("Ask for read access to your keyboard. The input group grants broader access to programs running as your user.");
+    }
 
     let (has_alsa, has_wpctl, mic_active) = mic_monitor::availability_summary();
     println!(

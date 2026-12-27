@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Klickr — Try 14 mechanical keyboards</title>
+<meta name="description" content="Hear all 14 Klickr switch packs. Free, open-source typing sounds for macOS, Windows and Linux.">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f7f5ef;color:#222421;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main,nav,footer{width:min(1100px,90%);margin:auto}
+nav,footer,.controls,.top,.row,.strip{display:flex;align-items:center;justify-content:space-between;gap:12px}
+nav{padding:24px 0;border-bottom:1px solid #cdcac1}
+b.logo{font-size:26px;letter-spacing:-1.6px;display:flex;align-items:center;gap:11px}
+.logo:before{content:"";width:30px;height:30px;background:linear-gradient(135deg,#494943,#1d1e1b);border-radius:8px;box-shadow:0 3px #141412,inset 0 0 0 3px #33342f,inset 0 0 0 4px #67675e}
+a{color:inherit;text-underline-offset:4px}
+nav a{font-weight:600;font-size:14px}
+.hero{display:grid;grid-template-columns:0.94fr 1.06fr;align-items:center;gap:6%;padding:72px 0 82px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(48px,5.6vw,78px);line-height:.98;letter-spacing:-.065em;margin-bottom:24px}
+h1 span{color:#c64020}
+p{color:#52544e;max-width:44ch}
+.intro p{font-size:18px;max-width:39ch}
+button,select{font:inherit;color:inherit;cursor:pointer}
+button:focus-visible,select:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid #196dd7;outline-offset:4px}
+.cta,.download a{display:inline-block;text-decoration:none;border-radius:9px;font-weight:650}
+.cta{color:white;background:#222421;padding:13px 21px;margin-top:28px}
+.cta:hover,.download a:hover{background:#a93418;color:#fff}
+.console{background:linear-gradient(145deg,#e4e2d8,#cfcdc2);border:1px solid #bab7a9;border-radius:24px;padding:24px;box-shadow:inset 0 2px 3px #fff,0 6px #aaa79b,0 8px #979487,0 23px 32px -13px #50493266;min-width:0}
+.top{margin-bottom:17px;font:600 11px ui-monospace,Menlo,monospace;letter-spacing:1.5px}
+.top:before{content:"";width:8px;height:8px;border-radius:50%;background:#ef6039;box-shadow:0 0 0 2px #9d9a8f}
+.top i{margin-left:auto;width:72px;height:19px;background:repeating-linear-gradient(90deg,#76766f 0 3px,transparent 3px 7px);border-radius:3px}
+select{width:100%;min-width:0;max-width:100%;font-size:17px;background:#fbfaf6;border-radius:8px;border:1px solid #aeac9e;font-weight:600;padding:11px}
+.controls button{padding:12px 18px;border:0;color:white;border-radius:8px;background:#242622;white-space:nowrap;font-size:15px;font-weight:600}
+.controls button:hover{background:#41433e}
+.board{background:#302f2c;padding:7px 7px 11px;border-radius:13px;box-shadow:inset 0 2px 5px #171612,0 1px #fff;margin:18px 0}
+.row{gap:5px;margin-bottom:8px}
+.row:last-child{margin:0}
+.key{flex:1;min-width:0;height:clamp(42px,4.8vw,62px);background:linear-gradient(#fffefa,#e4e1d6);box-shadow:0 5px #b2aca0,inset 0 0 0 2px #fff8,0 7px 3px #171614;border:1px solid #cecabd;border-radius:8px;font:600 16px ui-monospace,Menlo,monospace}
+.key:nth-child(3n){background:linear-gradient(#ebe9e0,#d3cfc4)}
+.key:active,.key.on{transform:translateY(4px);box-shadow:0 1px #978f80;background:#ffc9a9}
+.row .key.accent{flex:2;color:#fff;background:linear-gradient(#ff764d,#d83e16);border-color:#ed7c5d;box-shadow:0 5px #9f3418,inset 0 0 0 1px #fff5}
+.strip{font-size:13px;color:#383934;gap:9px}
+.strip span{font-weight:650}
+input{accent-color:#a33119;width:29%;margin:0}
+#status{font-size:13px;margin-top:17px;text-align:center;max-width:100%}
+.download{border-top:1px solid #cdcac1;padding:35px 0}
+h2{font-size:30px;line-height:1.15;letter-spacing:-1px;margin-bottom:11px}
+.download p{max-width:82ch;font-size:15px}
+.links{display:flex;flex-wrap:wrap;gap:10px;margin:20px 0}
+.download .links a{border:1px solid #b0afa7;padding:10px 14px;font-size:14px;display:inline-block;border-radius:8px;text-decoration:none;font-weight:600}
+footer{border-top:1px solid #cdcac1;padding:20px 0 42px;font-size:14px;align-items:start}
+details{min-width:0}summary{cursor:pointer}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
+@media(max-width:820px){.hero{grid-template-columns:1fr;gap:34px;padding:36px 0 48px}.console{padding:17px}.key{font-size:13px}.intro p{font-size:16px}.controls button{padding:12px}.cta{margin-top:18px}nav{padding:14px 0}.strip{font-size:12px}.top{font-size:10px}.links a{flex:1 1 40%}footer{flex-wrap:wrap}h1{font-size:clamp(44px,10vw,65px)}}
+</style>
+<nav><b class="logo">Klickr</b><a href="https://github.com/SanjeevAryanUni/klickr">View on GitHub ↗</a></nav>
+<main>
+<section class="hero">
+<div class="intro"><h1>One keyboard.<br><span>14 sounds.</span></h1>
+<p>Give each keystroke a soft thock or a sharp click. Klickr follows your typing rhythm and can sense the impact of each tap on supported Apple Silicon MacBooks.</p>
+<a class="cta" href="#download">Get Klickr for free ↓</a></div>
+<div>
+<section class="console" aria-label="Sound preview">
+<div class="top">SWITCH SAMPLER<i></i></div>
+<div class="controls"><select id="pack" aria-label="Switch pack"></select><button id="play">▶ Play</button></div>
+<div class="board" id="board" aria-label="Tap a key to play a sample"></div>
+<div class="strip"><span id="kind"></span><label for="level">Volume</label><input id="level" type="range" min="0" max="100" value="65"><output id="amount" for="level">65%</output></div>
+</section>
+<p id="status" role="status">Tap a key or press Play. No keyboard permission needed.</p>
+</div>
+</section>
+<section class="download" id="download"><h2>Take it to your desktop</h2>
+<p>Choose the latest published build. The desktop app listens for key presses to play sounds locally. It never saves or uploads what you type.</p>
+<div class="links">
+<a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-macOS-universal.zip">↓ macOS 13+</a>
+<a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-Windows-x64.zip">↓ Windows x64</a>
+<a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/klickr-linux-x86_64.tar.gz">↓ Linux x64</a>
+<a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/klickr-linux-aarch64.tar.gz">↓ Linux ARM64</a>
+<a href="https://github.com/SanjeevAryanUni/klickr/releases/latest">Fedora RPM &amp; checksums ↗</a></div>
+<p>Review the release and publisher before opening. Some builds are unsigned or ad-hoc signed. Mute before entering secrets. Only macOS pauses for Secure Input, and some password fields leave it off.</p></section>
+</main>
+<footer><details><summary>Sound credits and licenses</summary><pre id="credits"></pre></details><a href="https://github.com/SanjeevAryanUni/klickr/issues/new/choose">Report an issue ↗</a></footer>
+<script src="packs.js"></script>
+<script>
+const el=id=>document.getElementById(id), pack=el('pack'), play=el('play'), level=el('level');
+const keys=[], sounds=new Map(), voices=new Set(), timers=new Set();
+let context, session=0, playing=false;
+for(const [i,p] of packs.entries()) pack.add(new Option(p.name,i));
+pack.value=packs.findIndex(p=>p.id==='holy-panda');
+el('credits').textContent=packs.map(p=>p.name+'\n'+p.license).join('\n\n');
+level.oninput=()=>el('amount').textContent=level.value+'%';
+function after(fn,ms){const id=setTimeout(()=>{timers.delete(id);fn()},ms);timers.add(id)}
+function stop(){
+  session++; playing=false;play.textContent='▶ Play';
+  timers.forEach(clearTimeout);timers.clear();
+  voices.forEach(s=>s.stop());voices.clear();
+  keys.forEach(k=>k.classList.remove('on'));
+}
+function choose(){
+  stop(); const p=packs[pack.value];
+  el('kind').textContent=p.type;
+  el('status').textContent='Tap a key or press Play. No keyboard permission needed.';
+}
+pack.onchange=choose;
+async function load(){
+  context??=new AudioContext(); await context.resume();
+  const p=packs[pack.value];
+  if(!sounds.has(p)) sounds.set(p,Promise.all([p.press,p.release].map(x=>x?context.decodeAudioData(Uint8Array.from(atob(x),c=>c.charCodeAt(0)).buffer):null)));
+  return sounds.get(p);
+}
+function hit(key,pair,strength){
+  key.classList.add('on');after(()=>key.classList.remove('on'),90);
+  pair.forEach((buffer,i)=>{
+    if(!buffer)return;
+    const src=context.createBufferSource(),gain=context.createGain();
+    src.buffer=buffer; src.playbackRate.value=.97+.06*strength;
+    gain.gain.value=(+level.value/100)*strength*(i ? .55 : 1);
+    src.connect(gain).connect(context.destination);
+    voices.add(src); src.onended=()=>voices.delete(src);
+    src.start(context.currentTime+i*.086);
+  });
+}
+function error(){stop(); sounds.clear();el('status').textContent='Audio unavailable. Try opening this page in a browser with sound enabled.'}
+for(const letters of ['QWERTYU','ASDFGHJ','ZXCVB↵']){
+  const row=document.createElement('div');row.className='row';el('board').append(row);
+  for(const letter of letters){
+    const key=document.createElement('button');key.className='key'+(letter==='↵'?' accent':'');key.textContent=letter;
+    key.setAttribute('aria-label','Play '+letter);keys.push(key);row.append(key);
+    key.onclick=async()=>{if(playing)stop();const token=session;try{const pair=await load();if(token===session)hit(key,pair,.83)}catch{error()}};
+  }
+}
+play.onclick=async()=>{
+  if(playing){choose();return}
+  playing=true;play.textContent='■ Stop';const token=session;
+  try{
+    const pair=await load();if(token!==session)return;
+    el('status').textContent=packs[pack.value].name+' · soft to firm';
+    const sequence=[6,10,2,8,9,16,14,7,9,1,15,10,17,19];
+    sequence.forEach((n,i)=>after(()=>hit(keys[n],pair,.32+i*.05),i*145+(i>5?205:0)));
+    after(choose,2450);
+  }catch{error()}
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)choose()});
+choose();
+</script>
+</html>

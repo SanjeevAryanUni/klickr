@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [2.4.0]
 
 ### Getting started
+- **Listen first** — Download `Klickr-preview.html` and open it in a browser. Try all 14 packs offline without granting keyboard access.
 - **Mac** — Open Klickr from Applications and click **Test** in the menu bar. Enable Input Monitoring to hear typing in other apps. You may need to refresh or reopen after an upgrade.
 - **Windows** — Extract the entire ZIP. Keep `SoundPacks` beside `klickr.exe`. Use the tray icon to try a phrase in the new Typing Demo Studio.
 - **Linux** — Extract the tarball for your CPU or install the Fedora RPM. Run `klickr --doctor` before enabling the user service.

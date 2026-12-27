@@ -1,194 +1,67 @@
-<p align="center">
-  <img src="assets/klickr-icon-512.png" alt="Klickr icon" width="112" height="112" />
-</p>
+<p align="center"><img src="assets/klickr-icon-512.png" alt="" width="92"></p>
 
 <h1 align="center">Klickr</h1>
 
-<p align="center">
-  <strong>Velocity-sensitive mechanical keyboard acoustics for macOS, Windows, and Linux.</strong><br />
-  Native, open-source utilities sharing 14 studio-recorded switch packs with zero keystroke logging.
-</p>
+<p align="center"><strong>Give your keyboard a sound you love.</strong><br>
+14 recorded switch packs for macOS, Windows and Linux. Free and open source.</p>
 
 <p align="center">
-  <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest">
-    <img src="https://img.shields.io/github/v/release/SanjeevAryanUni/klickr?style=flat-square" alt="Latest Release" />
-  </a>
-  <a href="https://github.com/SanjeevAryanUni/klickr/actions/workflows/ci.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/SanjeevAryanUni/klickr/ci.yml?branch=main&label=CI&style=flat-square" alt="CI Status" />
-  </a>
-  <a href="LICENSE">
-    <img src="https://img.shields.io/github/license/SanjeevAryanUni/klickr?style=flat-square" alt="MIT License" />
-  </a>
-  <img src="https://img.shields.io/badge/platforms-macOS%20Universal%20%7C%20Windows%20x64%20%7C%20Linux%20x86__64%20%26%20arm64-2ea44f?style=flat-square" alt="Supported Platforms" />
+  <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-macOS-universal.zip"><img alt="Download for macOS" src="https://img.shields.io/badge/%E2%86%93_macOS-Universal-242624?style=for-the-badge"></a>
+  <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/Klickr-Windows-x64.zip"><img alt="Download for Windows" src="https://img.shields.io/badge/%E2%86%93_Windows-x64-1769ab?style=for-the-badge"></a>
+  <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/klickr-linux-x86_64.tar.gz"><img alt="Download for Linux x64" src="https://img.shields.io/badge/%E2%86%93_Linux-x64-994128?style=for-the-badge"></a>
+  <a href="https://github.com/SanjeevAryanUni/klickr/releases/latest/download/klickr-linux-aarch64.tar.gz"><img alt="Download for Linux ARM64" src="https://img.shields.io/badge/%E2%86%93_Linux-ARM64-994128?style=for-the-badge"></a>
 </p>
 
-<p align="center">
-  <img src="docs/media/banner.webp" alt="Klickr banner" width="100%" />
-</p>
+<p align="center"><a href="https://github.com/SanjeevAryanUni/klickr/releases/latest">Latest release, Fedora RPMs and checksums</a> · <a href="https://github.com/SanjeevAryanUni/klickr/raw/refs/heads/main/docs/media/demo.mp3">Hear the 18-second sample</a> · <a href="CHANGELOG.md">What's new</a></p>
 
-<p align="center">
-  <img src="docs/media/demo.webp" alt="Klickr live demo showing real-time velocity-sensitive keystroke acoustics" width="840" />
-</p>
+Try a soft tap, then type a little harder. On supported Apple Silicon MacBooks, Klickr uses the vibration of the laptop to estimate each impact. On other keyboards, it can follow your typing rhythm or play at a steady level.
 
-<p align="center">
-  <strong>🎧 <a href="docs/media/demo.mp3">Listen to the 18-second audio demo</a></strong>
-  — Holy Panda soft vs. slam, Cherry MX Blue, Topre, then a Soft→Slam velocity ramp,
-  mixed from the real bundled packs (<code>scripts/generate_demo_audio.py</code>).
-</p>
+**Listen before installing.** Starting with v2.4.0, download `Klickr-preview.html` from [Releases](https://github.com/SanjeevAryanUni/klickr/releases) and open it in a browser. Tap the on-screen keys to compare the packs. The sampler works offline without keyboard access. The [audio demo](docs/media/demo.mp3) mixes real samples from Holy Panda, Cherry MX Blue and Topre.
 
----
+<p align="center"><img src="docs/media/demo.webp" alt="Klickr sound packs and typing dynamics" width="840"></p>
 
-## Quick Start
+## Before you install
 
-Prebuilt releases ship with `SHA256SUMS.txt` verification and SLSA/Sigstore build provenance attestations (`v2.2.0`+) on [GitHub Releases](https://github.com/SanjeevAryanUni/klickr/releases/latest). Every one-line installer below verifies the SHA-256 checksum before installing and requires no admin/`sudo` prompt. **Installers are version-pinned end to end:** a script fetched from the `v2.3.0` tag installs the `v2.3.0` assets (its embedded version), never whatever release happens to be latest when you run it. Pass `--latest` / `-Latest` to explicitly track the newest release instead.
+The buttons above always point to the latest **published** version. Check the release number if you are browsing a development branch. The setup guide below covers 2.4.0.
 
-### One-Line Install (Pinned `v2.3.0`)
+Klickr needs keyboard access to play sounds while you use other apps. It processes presses locally without saving or uploading what you type. People nearby can hear your typing rhythm. **Mute before typing secrets.** Only macOS pauses automatically when Secure Input is active, and some password fields leave it off. You can exclude sensitive apps on macOS and Windows. [Read the privacy and signing details](SECURITY.md).
 
-- **macOS (Universal — Apple Silicon & Intel)** — installs `/Applications/Klickr.app`, clears quarantine, and launches:
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.3.0/install.sh | bash
-  ```
-- **Windows 10 / 11 (x64, PowerShell)** — installs to `%LOCALAPPDATA%\Klickr`, adds a Start Menu shortcut, and launches:
-  ```powershell
-  irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.3.0/install.ps1 | iex
-  ```
-- **Linux / Fedora (`x86_64` & `aarch64`, Wayland-native)** — installs `~/.local/bin/klickr` and `~/.local/share/klickr/SoundPacks`:
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/v2.3.0/install.sh | bash
-  ```
+Verify the publisher and review the signing status in the release notes. Some macOS builds use ad-hoc signing and some Windows builds are unsigned. If a system warning leaves you unsure, stop and verify the download.
+
+| Platform | First steps | Mute |
+| --- | --- | --- |
+| **macOS 13+**, Apple Silicon or Intel | Unzip, drag Klickr to Applications and open it. Click the menu bar icon and **Test**. Enable **Input Monitoring** for Klickr in System Settings → Privacy & Security. Return to the menu bar and click **Refresh**. | ⌘ Shift M |
+| **Windows 10/11** x64 | Extract the entire ZIP. Keep `SoundPacks` alongside `klickr.exe`. Open the app, find its tray icon under **^** and try **Test** or **Compare All**. | Ctrl Shift M |
+| **Linux** x64 or ARM64 | Extract the tarball and keep the folder together. In that folder, run `./klickr --test`, then `./klickr --doctor`. Run `./klickr` to start. Fedora users can install the matching RPM. | Ctrl Shift M |
+
+**Still silent?** Check your volume, mute state, microphone activity and app exclusions. On Mac, quit and reopen after granting access. If the listener still fails, follow the optional Accessibility step. After an ad-hoc upgrade you may need to renew access. On Linux, check for a readable keyboard before changing permissions. Adding yourself to the input group can give every program on your account broad device access.
+
+[Windows guide](KlickrWindows/README.md) · [Linux permissions and startup](KlickrLinux/README.md) · [Release checklist](docs/RELEASING.md) · [Report an issue](https://github.com/SanjeevAryanUni/klickr/issues/new/choose)
 
 <details>
-<summary>Optional: install from <code>main</code>, install Fedora RPM (<code>x86_64</code> / <code>aarch64</code>), pin a tag, or uninstall</summary>
+<summary>Package managers, installer scripts, verification and removal</summary>
 
-- **Install the latest release** (the `main`-branch script otherwise installs its embedded version, same as the pinned commands above):
-  ```bash
-  # macOS / Linux
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --latest
-  ```
-  ```powershell
-  # Windows (PowerShell)
-  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Latest
-  ```
-- **Fedora RPM (`x86_64` or `aarch64`):** download `klickr-2.3.0-1.x86_64.rpm` or `klickr-2.3.0-1.aarch64.rpm` from [GitHub Releases](https://github.com/SanjeevAryanUni/klickr/releases/latest) and run:
-  ```bash
-  sudo dnf install ./klickr-2.3.0-1.$(uname -m).rpm
-  ```
-  The RPM installs `/usr/bin/klickr`, `/usr/lib/systemd/user/klickr.service`, `/usr/share/applications/klickr.desktop`, `/usr/share/icons/hicolor/512x512/apps/klickr.png`, and the 14 shared sound packs under `/usr/share/klickr/SoundPacks`.
-- **Pin a version** (`--version v2.3.0` / `-Version v2.3.0`) or **uninstall**:
-  ```bash
-  # macOS / Linux
-  curl -fsSL https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.sh | bash -s -- --uninstall
-  ```
-  ```powershell
-  # Windows (PowerShell)
-  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/SanjeevAryanUni/klickr/main/install.ps1))) -Uninstall
-  ```
-- **Verify Sigstore build provenance** (optional, via `gh` CLI):
-  ```bash
-  gh attestation verify <downloaded-archive-or-rpm> --repo SanjeevAryanUni/klickr
-  ```
+The [Homebrew tap](https://github.com/SanjeevAryanUni/homebrew-klickr) can lag behind Releases. Check `brew info --cask SanjeevAryanUni/klickr/klickr` before installing with `brew install --cask SanjeevAryanUni/klickr/klickr`. Check [WinGet submission status](https://github.com/microsoft/winget-pkgs/pull/518024) before using WinGet. The packaging folder contains the last submitted or prepared manifests. The release workflow generates new ones from the actual archives.
+
+For scripted installation, download and inspect `install.sh` or `install.ps1` from the Git tag matching your release. Run the saved script using `bash install.sh` or `.\install.ps1`. Both default to their embedded version and verify SHA-256 before replacing files. Use `--latest` or `-Latest` to request the newest build. The macOS script needs write access to Applications. Use `bash install.sh --uninstall` or `.\install.ps1 -Uninstall` to reverse a scripted install.
+
+Compare the archive with `SHA256SUMS.txt` on the release page using `shasum -a 256` on Mac, `sha256sum` on Linux or `Get-FileHash` on Windows. With GitHub CLI, verify build provenance using `gh attestation verify <archive> --repo SanjeevAryanUni/klickr`.
+
+For manual installs, quit Klickr and remove the extracted app or folder. Disable login or service startup first. Remove package-manager installs with the same manager. Your preferences and custom packs are separate from the app.
 
 </details>
 
-### Package Managers
+## Inside Klickr
 
-**macOS (Homebrew tap):**
+**Mac** · Choose a switch, tune the tone and see the impact meter respond as you type.
 
-```bash
-brew tap SanjeevAryanUni/klickr
-brew install --cask klickr
-```
+<p><img src="docs/media/macos-ui.webp" width="49%" alt="macOS sound pack picker and controls"> <img src="docs/media/sensor-slam.webp" width="49%" alt="Apple Silicon impact meter showing a firm strike"></p>
 
-**Windows (winget):** submission in review at
-[microsoft/winget-pkgs#518024](https://github.com/microsoft/winget-pkgs/pull/518024);
-once merged, `winget install SanjeevAryanUni.Klickr` will work. Until then,
-test the local manifest: `winget install --manifest packaging/winget`
+**Windows** · Play a phrase across all 14 packs, tune the sound or choose apps to silence. These previews render the Windows interface from its UI code with fallback fonts. Appearance varies by system.
 
-**Arch Linux (AUR):** manifest ready in [`packaging/aur/`](packaging/aur/),
-not yet submitted; build locally with `cd packaging/aur && makepkg -si`.
+<p><img src="docs/media/windows-play.webp" width="32%" alt="Windows Play tab with Typing Demo Studio"> <img src="docs/media/windows-feel.webp" width="32%" alt="Windows Feel tab showing dynamics and stereo controls"> <img src="docs/media/windows-rules.webp" width="32%" alt="Windows Rules tab with auto-mute and exclusions"></p>
 
----
-
-## Visual Tour & What's New in `v2.3.0`
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/media/macos-ui.webp" alt="Klickr macOS menu bar popover UI" width="100%" />
-      <p align="center"><em>macOS menu bar popover with live telemetry, Tone EQ, custom pack picker, and 5-second delete undo.</em></p>
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/media/sensor-slam.webp" alt="Klickr hardware SPU accelerometer slam velocity classification" width="100%" />
-      <p align="center"><em>Real-time Apple Silicon SPU accelerometer impact sensing (Soft / Medium / Hard / Slam).</em></p>
-    </td>
-  </tr>
-</table>
-
-### Highlights
-
-- **Real Hardware Impact Sensing (Apple Silicon)**: Reads chassis vibration via the internal MacBook SPU accelerometer (`AppleSPUHIDDevice`, `0xFF00` / `0x03`) with a `dt`-normalized gravity baseline filter, 512-sample O(1) circular buffer, bounded stalled-sensor recovery, and **Adaptive Cadence** / **Fixed Medium** fallbacks.
-- **Universal macOS + Customizable Global Hotkey**: Ships as `Klickr-macOS-universal.zip` (`arm64` + `x86_64`), adds a **Rules → Record…** shortcut recorder (default `⌘⇧M`) with collision checks, VoiceOver announcements, off-thread `SoundEngine` dispatch, and a 5-second **Undo** banner when removing custom packs.
-- **14 Authentic Studio-Recorded Sound Packs (`190` WAVs, `2.74 MiB`)**:
-  - **Tactile**: Holy Panda, Cherry MX Brown, Topre
-  - **Clicky**: Cherry MX Blue, Kailh Box Navy, SKCM Blue Alps
-  - **Linear**: Gateron Black Ink, Gateron Red Ink, Alpaca, NovelKeys Cream, Cherry MX Black, Tealios V2
-  - **Vintage**: Buckling Spring, 1960s Typewriter
-  - All packs are 44.1 kHz, 2-channel stereo, 16-bit PCM, peak-capped at `-2.5 dBFS`, with `0` clipped samples. See [CREDITS.md](CREDITS.md) for provenance and [CHANGELOG.md](CHANGELOG.md) for release notes.
-- **Native Windows Companion (`KlickrWindows/`)**: Single-binary Rust app (`klickr.exe`, zero WebView2) with `eframe`/`egui` GPU popover, premultiplied tray icon alpha, automatic 2s default output device switching, `lockapp.exe` tracker reset, `WH_KEYBOARD_LL` fast-path atomic state checks, `cpal` WASAPI audio, and `Ctrl+Shift+M` global mute. See [KlickrWindows/README.md](KlickrWindows/README.md).
-- **Native Linux / Fedora Companion (`KlickrLinux/`)**: Wayland-native Rust daemon (`x86_64` & `aarch64`) using read-only `evdev` + PipeWire/ALSA, `--status` / `--enable` / `--disable` / `--doctor` CLI controls, and `.rpm` packaging with `.desktop` entry, 512px icon, and `systemd` user unit. See [KlickrLinux/README.md](KlickrLinux/README.md).
-
----
-
-## How Klickr Compares
-
-| Capability | Klickr | Mechvibes | Klack |
-| --- | :---: | :---: | :---: |
-| Price & License | **Free & Open Source (MIT)** | Free & Open Source | Paid ($4.99+) |
-| Platforms | **macOS (Universal), Windows (x64), Linux (`x86_64` & `aarch64`)** | macOS, Windows, Linux (Electron) | macOS only |
-| Runtime Footprint | **Native Swift / Rust (~2–6 MB binary, no Electron/WebView2)** | Electron / Chromium | Native Swift |
-| Hardware SPU Accelerometer Velocity | **Yes (Apple Silicon MacBooks)** | No | No |
-| Adaptive Cadence Velocity | **Yes (EWMA + key mass)** | No | Partial |
-| Automatic Mic-Active Mute | **Yes (all 3 OSes, read-only)** | No | No |
-| Per-App Exclusions & Password-Field Pause | **Yes** | Limited | Yes |
-| Verified Clean-License Studio Packs | **14 packs (MIT & CC0-1.0, documented in `CREDITS.md`)** | Mixed community packs | Proprietary |
-
----
-
-## Privacy & Security
-
-Klickr is **100% local and offline** with **zero keystroke logging** (see [SECURITY.md](SECURITY.md) for the full threat model):
-
-- No characters, text buffers, passwords, or keystroke histories are recorded, written to disk, printed, or transmitted over the network.
-- macOS disables the `CGEventTap` (`listenOnly`) while muted/excluded and pauses automatically whenever `IsSecureEventInputEnabled()` is active.
-- Microphone auto-mute uses read-only OS flags only (`kAudioDevicePropertyDeviceIsRunningSomewhere` on macOS, `ConsentStore\microphone` registry timestamps on Windows, `/proc/asound` & `wpctl status` on Linux) — it never requests mic permission or records audio.
-
----
-
-## First-Time Setup
-
-### macOS Permissions
-
-1. Open **System Settings → Privacy & Security → Accessibility** and enable **Klickr**.
-2. Open **System Settings → Privacy & Security → Input Monitoring** and enable **Klickr**.
-3. Return to Klickr (or click **Refresh** in the status card); the status pill turns green once the event tap attaches.
-
-> **Ad-hoc Upgrade Note (GitHub Releases):** Prebuilt macOS zips from GitHub Releases are ad-hoc signed (`SIGN_IDENTITY="-"`) unless Developer ID secrets are configured. Whenever an ad-hoc build replaces `/Applications/Klickr.app`, macOS invalidates existing TCC grants—re-enable (or remove and re-add) **Klickr** in **Accessibility** and **Input Monitoring**, then click **Quit & Reopen Klickr**.
-
-### Windows Notes (SmartScreen & Tray Overflow)
-
-- **SmartScreen**: Prebuilt Windows binaries are unsigned. On manual downloads, click **More info → Run anyway** (or use `install.ps1`, which verifies `SHA256SUMS.txt` automatically).
-- **Windows 11 Tray Overflow**: Check the taskbar **`^`** overflow menu and drag Klickr onto the taskbar; left-click opens the popover, right-click opens quick controls, and `Ctrl+Shift+M` toggles mute.
-
-### Fedora / Linux Permissions & Auto-Start
-
-```bash
-sudo usermod -aG input "$USER"   # log out and back in once
-klickr --doctor                  # verify packs, PipeWire/ALSA audio, evdev, and systemd unit
-klickr --status                  # inspect active config, pack, and unit state
-klickr --install-service         # or: systemctl --user enable --now klickr.service (RPM)
-```
-
----
+**Linux** · Use the CLI to control playback. Try `klickr --list-packs`, `klickr --pack holy-panda` and `klickr --volume 65`. Add a user service with `klickr --install-service` after verifying audio and keyboard access.
 
 ## Detailed Feature & Platform Matrix
 
@@ -212,7 +85,7 @@ klickr --install-service         # or: systemctl --user enable --now klickr.serv
 | --- | :---: | :---: | :---: |
 | Architectures | Universal (`arm64` + `x86_64`) | `x64` | `x86_64` & `aarch64` |
 | UI surface | SwiftUI menu bar popover | Native `eframe`/`egui` popover + Win32 tray | CLI + `klickr.desktop` + `systemd` user unit |
-| Shared 14 Schema v2 packs (`2.74 MiB`) | Yes | Yes (reused directly) | Yes (reused directly) |
+| Shared 14 Schema v2 packs (`2.74 MiB`) | Yes | Yes (shared assets) | Yes (shared assets) |
 | Custom packs (`manifest.json` Schema v2) | Yes (`~/Library/Application Support/Klickr/SoundPacks`) + 5s Undo | Yes (`%APPDATA%\Klickr\SoundPacks`) | Yes (`${XDG_CONFIG_HOME:-~/.config}/klickr/SoundPacks`) |
 | Custom pack audio formats | WAV, MP3, M4A, AIFF (`AVAudioFile`) | WAV (8/16/24/32-bit PCM & 32f via `hound`) | WAV (8/16/24/32-bit PCM & 32f via `hound`) |
 | Hardware accelerometer impact sensing | Yes (Apple Silicon SPU) | No | No |
@@ -222,6 +95,7 @@ klickr --install-service         # or: systemctl --user enable --now klickr.serv
 | Live typing telemetry meter | Yes | Yes | `--status` snapshot |
 | Global mute hotkey | Customizable (default `⌘⇧M`) | `Ctrl+Shift+M` (toggleable) | `Ctrl+Shift+M` |
 | Auto-mute when microphone active | Yes (read-only CoreAudio) | Yes (read-only ConsentStore registry) | Yes (read-only `/proc/asound` / `wpctl`) |
+| Secure Input pause | When macOS signals Secure Input | No | No |
 | Per-app exclusions | Yes (bundle IDs + picker) | Yes (`excluded_exes` + running-apps picker) | No |
 | VoiceOver / Accessibility | VoiceOver announcements | AccessKit widget metadata + High Contrast | CLI + terminal desktop entry |
 | Launch at Login | Yes (`SMAppService`) | Yes (`Run` + `StartupApproved`) | Yes (`systemd --user`) |
@@ -235,7 +109,7 @@ klickr --install-service         # or: systemctl --user enable --now klickr.serv
 - **macOS (`Klickr/`)**:
   ```bash
   python3 scripts/build_soundpacks.py --verify-only
-  cd Klickr && swift build -c release -Xswiftc -strict-concurrency=complete && swift test
+  (cd Klickr && swift build -c release -Xswiftc -strict-concurrency=complete && swift test)
   ./scripts/build_app.sh --install          # host arch (auto-selects Apple Development cert if present)
   UNIVERSAL=1 ./scripts/build_app.sh        # universal arm64 + x86_64 bundle
   ```
@@ -311,9 +185,9 @@ klickr/
 ├── KlickrLinux/                          # Native Linux daemon (Rust / evdev / PipeWire-ALSA)
 ├── packaging/
 │   ├── build_rpm.sh                      # Builds x86_64 & aarch64 Fedora RPMs (.desktop + systemd + icon)
-│   ├── homebrew/klickr.rb                # Homebrew Cask (submission pending)
-│   ├── winget/                           # winget manifests (submission pending)
-│   └── aur/                              # AUR PKGBUILD (submission pending)
+│   ├── homebrew/klickr.rb                # Homebrew cask snapshot
+│   ├── winget/                           # WinGet submission snapshot
+│   └── aur/                              # AUR package snapshot
 ├── install.sh                            # One-line macOS & Linux installer (--version, --uninstall)
 ├── install.ps1                           # One-line Windows installer (-Version, -Uninstall)
 ├── .github/

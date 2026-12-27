@@ -46,23 +46,16 @@ The built binary is written to `KlickrLinux/target/release/klickr`. Release buil
 
 ---
 
-## `input` Group Setup (Wayland & X11)
+## Keyboard access on Wayland and X11
 
-Reading `/dev/input/event*` requires membership in the `input` group (no root daemon required):
+Run `klickr --test` to preview audio and `klickr --doctor` to check for a readable keyboard. If a keyboard is detected, no group change is needed. Otherwise, ask your administrator for read permission on your keyboard device. Klickr retries automatically.
 
-```bash
-sudo usermod -aG input "$USER"
-```
+<details>
+<summary>Optional system-wide input group access</summary>
 
-Log out and back in (or reboot) for the group change to take effect. If permissions are not yet configured, Klickr prints these exact instructions and keeps retrying every 2 seconds instead of crashing.
+Membership in the `input` group can give **all programs running as your user** broad access to input devices. If you understand and accept that scope, run `sudo usermod -aG input "$USER"`, log out and back in, and rerun `klickr --doctor`. To revoke group membership later, run `sudo gpasswd -d "$USER" input` and log out of all sessions.
 
-Verify everything with:
-
-```bash
-./KlickrLinux/target/release/klickr --doctor
-```
-
-> **Note:** Membership in the `input` group can give every program running as your user broad access to input devices. Prefer a keyboard-only read permission from your administrator where available.
+</details>
 
 ---
 

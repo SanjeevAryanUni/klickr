@@ -519,8 +519,7 @@ fn scanner_loop(
         if active_count == 0 && denied_count > 0 && !warned_permission {
             eprintln!(
                 "[klickr] Permission denied reading /dev/input/event* devices.\n\
-                 Add your user to the `input` group and log out/in (or reboot):\n\
-                 \n  sudo usermod -aG input \"$USER\"\n\
+                 Ask for read access to your keyboard. The input group also grants broad device access to other programs.\n\
                  \nRetrying automatically (denied nodes are rechecked every 15 seconds)..."
             );
             warned_permission = true;

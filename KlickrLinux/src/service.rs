@@ -78,7 +78,7 @@ ExecStart=\"{escaped}\"\n\
 Restart=on-failure\n\
 RestartSec=2\n\
 # Conservative sandboxing. Deliberately NOT set: PrivateDevices/DeviceAllow\n\
-# (must read /dev/input/event* via the login session's `input` group),\n\
+# (needs read access to keyboard event devices in the login session),\n\
 # ProtectHome/ProtectSystem=strict (config + packs live under $HOME),\n\
 # MemoryDenyWriteExecute (audio backend libraries).\n\
 NoNewPrivileges=true\n\
@@ -113,19 +113,6 @@ fn escape_exec_start(raw: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn current_user_in_input_group() -> bool {
-    let Ok(output) = Command::new("id").arg("-nG").output() else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .any(|g| g == "input")
-}
-
-#[cfg(target_os = "linux")]
 pub fn install_service() -> Result<(), String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Failed to resolve current executable path: {e}"))?;
@@ -151,12 +138,10 @@ pub fn install_service() -> Result<(), String> {
         .map_err(|e| format!("Failed to write {}: {e}", unit_path.display()))?;
     println!("Wrote systemd user unit: {}", unit_path.display());
 
-    if !current_user_in_input_group() {
+    let report = crate::evdev_input::doctor_report();
+    if report.keyboard_devices == 0 && report.denied_nodes > 0 {
         eprintln!(
-            "Warning: current user is not in the 'input' group yet.\n\
-             The service will wait for /dev/input/event* access until you run:\n\
-             \n  sudo usermod -aG input \"$USER\"\n\
-             \nand log out and back in."
+            "No readable keyboard detected. Run klickr --doctor and ask for keyboard read access."
         );
     }
 

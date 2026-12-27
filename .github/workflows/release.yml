@@ -78,6 +78,8 @@ jobs:
           shellcheck -S warning install.sh packaging/build_rpm.sh
 
   build-macos:
+    outputs:
+      signed: ${{ steps.signing.outputs.enabled }}
     runs-on: macos-15
     needs: [version-check]
     steps:
@@ -219,6 +221,8 @@ jobs:
           if-no-files-found: error
 
   build-windows:
+    outputs:
+      signed: ${{ steps.authenticode.outputs.enabled }}
     runs-on: windows-latest
     needs: [version-check]
     steps:
@@ -258,6 +262,7 @@ jobs:
           if ($errors.Count) { throw ($errors -join "`n") }
 
       - name: Sign and verify Windows executable when configured
+        id: authenticode
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
@@ -277,6 +282,7 @@ jobs:
             $result = Set-AuthenticodeSignature -FilePath $path -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
             if ($result.Status -ne 'Valid' -or !$result.TimeStamperCertificate) { throw 'Windows signing or timestamp failed' }
             if ((Get-AuthenticodeSignature -FilePath $path).Status -ne 'Valid') { throw 'Invalid Windows signature' }
+            'enabled=true' >> $env:GITHUB_OUTPUT
           } finally { $cert.Dispose() }
 
       - name: Package Klickr-Windows-x64.zip
@@ -461,6 +467,12 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Verify and package the offline sound sampler
+        run: |
+          python3 scripts/build_preview.py
+          git diff --exit-code -- docs/packs.js
+          cp dist/Klickr-preview.html release-assets/
+
       - name: Normalize pre-release RPM filenames and generate SHA256SUMS.txt
         run: |
           cd release-assets
@@ -473,6 +485,7 @@ jobs:
 
           FILES=()
           for candidate in \
+            Klickr-preview.html \
             Klickr-macOS-universal.zip \
             Klickr-macOS-universal.dmg \
             Klickr-Windows-x64.zip \
@@ -485,7 +498,11 @@ jobs:
             fi
           done
 
-          if [[ "${#FILES[@]}" -lt 6 ]]; then
+          expected=7
+          if [[ -f Klickr-macOS-universal.dmg ]]; then
+            expected=8
+          fi
+          if [[ "${#FILES[@]}" -ne "$expected" ]]; then
             echo "::error::Missing release assets."
             exit 1
           fi
@@ -533,6 +550,20 @@ jobs:
           ' CHANGELOG.md > release-notes.md
 
           if [[ -s release-notes.md ]]; then
+            {
+              echo
+              echo "### Signing status"
+              if [[ "${{ needs.build-macos.outputs.signed }}" == "true" ]]; then
+                echo "- macOS — Developer ID signed and notarized."
+              else
+                echo "- macOS — ad-hoc signed. Apple has not verified the publisher."
+              fi
+              if [[ "${{ needs.build-windows.outputs.signed }}" == "true" ]]; then
+                echo "- Windows — Authenticode signed and timestamped."
+              else
+                echo "- Windows — unsigned. SmartScreen may display a warning."
+              fi
+            } >> release-notes.md
             echo "has_notes=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_notes=false" >> "$GITHUB_OUTPUT"
@@ -560,6 +591,7 @@ jobs:
           files: |
             release-assets/Klickr-macOS-universal.*
             release-assets/Klickr-Windows-x64.zip
+            release-assets/Klickr-preview.html
             release-assets/klickr-linux-x86_64.tar.gz
             release-assets/klickr-linux-aarch64.tar.gz
             release-assets/klickr-*-1.x86_64.rpm
@@ -575,6 +607,7 @@ jobs:
           files: |
             release-assets/Klickr-macOS-universal.*
             release-assets/Klickr-Windows-x64.zip
+            release-assets/Klickr-preview.html
             release-assets/klickr-linux-x86_64.tar.gz
             release-assets/klickr-linux-aarch64.tar.gz
             release-assets/klickr-*-1.x86_64.rpm

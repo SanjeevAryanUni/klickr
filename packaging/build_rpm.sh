@@ -203,8 +203,8 @@ install -m 0644 "%{_sourcedir}/staging/README.md" "%{buildroot}/usr/share/doc/kl
 
 %post
 echo "Klickr installed. Next steps:"
-echo "  1. Grant read access to keyboard events: sudo usermod -aG input <your-username>"
-echo "  2. Log out and back in, then verify: klickr --doctor"
+echo "  1. Test sound and keyboard access: klickr --test and klickr --doctor"
+echo "  2. If needed, request read access to your keyboard. The input group grants broader access."
 echo "  3. Optional auto-start: systemctl --user enable --now klickr.service"
 
 %preun
