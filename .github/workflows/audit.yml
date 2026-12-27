@@ -33,14 +33,10 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
 
-      # No Cargo.lock is committed yet, so generate one per crate first;
-      # audit then checks the exact resolved dependency set.
+      # Audit the committed Cargo.lock files directly so results reflect
+      # the exact pinned dependencies built and shipped.
       - name: Audit Windows crate
-        run: |
-          cargo generate-lockfile --manifest-path KlickrWindows/Cargo.toml
-          cargo audit --file KlickrWindows/Cargo.lock
+        run: cargo audit --file KlickrWindows/Cargo.lock
 
       - name: Audit Linux crate
-        run: |
-          cargo generate-lockfile --manifest-path KlickrLinux/Cargo.toml
-          cargo audit --file KlickrLinux/Cargo.lock
+        run: cargo audit --file KlickrLinux/Cargo.lock

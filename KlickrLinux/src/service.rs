@@ -1,14 +1,16 @@
 //! Systemd user service generator, installer, and status probe.
 
+#[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
-use std::io::Read;
+use std::io::{ErrorKind, Read};
+#[cfg(target_os = "linux")]
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 #[cfg(target_os = "linux")]
-use std::process::Stdio;
+use std::process::{Command, ExitStatus, Stdio};
 #[cfg(target_os = "linux")]
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
@@ -16,9 +18,20 @@ const UNIT_NAME: &str = "klickr.service";
 #[cfg(target_os = "linux")]
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
+const SYSTEMCTL_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const SYSTEMCTL_STDOUT_LIMIT: usize = 256 * 1024;
+#[cfg(target_os = "linux")]
+const SYSTEMCTL_STDERR_LIMIT: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
+#[cfg(target_os = "linux")]
+const COMMAND_POLL_STEP_MS: i32 = 25;
+#[cfg(target_os = "linux")]
 const SYSTEM_USER_UNIT_PATH: &str = "/usr/lib/systemd/user/klickr.service";
 
 /// Resolves `$XDG_CONFIG_HOME/systemd/user/klickr.service` (or `~/.config/systemd/user/klickr.service`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn service_file_path_from(
     xdg_config_home: Option<&str>,
     home: Option<&str>,
@@ -28,7 +41,13 @@ pub fn service_file_path_from(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| home.map(|h| PathBuf::from(h).join(".config")))?;
+        .or_else(|| {
+            home.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".config"))
+        })?;
     Some(base.join("systemd").join("user").join(UNIT_NAME))
 }
 
@@ -45,6 +64,7 @@ pub fn service_file_path() -> Result<PathBuf, String> {
 /// Standardizes on `WantedBy=default.target` instead of `graphical-session.target` so
 /// headless SSH/TTY sessions continue to work while `After=pipewire.service pipewire-pulse.service sound.target`
 /// orders startup after PipeWire/ALSA audio initialization.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn render_systemd_unit(exe_path: &Path) -> String {
     let escaped = escape_exec_start(&exe_path.to_string_lossy());
     format!(
@@ -81,16 +101,18 @@ fn escape_exec_start(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
+            '\n' | '\r' | '\0' => {}
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
             _ => out.push(ch),
         }
     }
     out
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 fn current_user_in_input_group() -> bool {
     let Ok(output) = Command::new("id").arg("-nG").output() else {
         return false;
@@ -103,10 +125,20 @@ fn current_user_in_input_group() -> bool {
         .any(|g| g == "input")
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 pub fn install_service() -> Result<(), String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Failed to resolve current executable path: {e}"))?;
+    if exe_path
+        .to_string_lossy()
+        .chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\0'))
+    {
+        return Err(
+            "Executable path contains control characters unsuitable for a systemd unit file."
+                .to_string(),
+        );
+    }
     let unit_path = service_file_path()?;
 
     if let Some(parent) = unit_path.parent() {
@@ -149,7 +181,7 @@ pub fn install_service() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 pub fn uninstall_service() -> Result<(), String> {
     let unit_path = service_file_path()?;
 
@@ -194,6 +226,7 @@ pub fn unit_status() -> String {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn format_unit_status(
     enabled_out: Option<&str>,
     active_out: Option<&str>,
@@ -229,48 +262,223 @@ fn format_unit_status(
 }
 
 #[cfg(target_os = "linux")]
-fn query_systemctl(args: &[&str]) -> Option<String> {
-    let mut child = Command::new("systemctl")
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+pub(crate) fn set_fd_nonblocking(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: Caller provides a valid open FD; F_GETFL/F_SETFL only read/update status flags.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
-    let reader_handle = child.stdout.take().map(|mut out| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
-            buf
-        })
-    });
+#[cfg(target_os = "linux")]
+pub(crate) struct CommandOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
 
-    let deadline = Instant::now() + SYSTEMCTL_TIMEOUT;
+#[cfg(target_os = "linux")]
+pub(crate) enum RunCommandError {
+    Spawn(std::io::Error),
+    Timeout,
+    Stopped,
+    Io(std::io::Error),
+}
+
+#[cfg(target_os = "linux")]
+fn drain_nonblocking_pipe<R: Read>(
+    pipe: &mut Option<R>,
+    kept: &mut Vec<u8>,
+    limit: usize,
+    scratch: &mut [u8; 8192],
+) {
+    let Some(reader) = pipe.as_mut() else {
+        return;
+    };
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(20));
+        match reader.read(scratch) {
+            Ok(0) => {
+                *pipe = None;
+                break;
             }
+            Ok(n) => {
+                if kept.len() < limit {
+                    let take = (limit - kept.len()).min(n);
+                    kept.extend_from_slice(&scratch[..take]);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
             Err(_) => {
+                *pipe = None;
+                break;
+            }
+        }
+    }
+}
+
+/// Runs a command with bounded wall-clock timeout, optional `stop_flag` cancellation,
+/// non-blocking `libc::poll()` draining to EOF (no `SIGPIPE` when output exceeds cap),
+/// and a short post-exit grace window so grandchildren holding pipes open never hang.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+    stop_flag: Option<&AtomicBool>,
+) -> Result<CommandOutput, RunCommandError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(if max_stdout > 0 {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(if max_stderr > 0 {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .spawn()
+        .map_err(RunCommandError::Spawn)?;
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    if let Some(ref out) = stdout {
+        if let Err(err) = set_fd_nonblocking(out.as_raw_fd()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RunCommandError::Io(err));
+        }
+    }
+    if let Some(ref err_pipe) = stderr {
+        if let Err(err) = set_fd_nonblocking(err_pipe.as_raw_fd()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RunCommandError::Io(err));
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut drain_deadline: Option<Instant> = None;
+    let mut exit_status: Option<ExitStatus> = None;
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut scratch = [0u8; 8192];
+
+    loop {
+        if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            if exit_status.is_none() {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+            }
+            return Err(RunCommandError::Stopped);
+        }
+
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    drain_deadline = Some(deadline.min(Instant::now() + PIPE_DRAIN_GRACE));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(RunCommandError::Io(err));
+                }
+            }
+        }
+
+        if exit_status.is_some() && stdout.is_none() && stderr.is_none() {
+            break;
+        }
+
+        let active_deadline = drain_deadline.unwrap_or(deadline);
+        let now = Instant::now();
+        if now >= active_deadline {
+            if exit_status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunCommandError::Timeout);
+            }
+            break;
+        }
+
+        let remaining_ms = active_deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        let wait_ms = remaining_ms.min(COMMAND_POLL_STEP_MS).max(1);
+
+        let mut fds = [
+            libc::pollfd {
+                fd: stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        // SAFETY: `fds` is a valid 2-element array living for the call duration.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if exit_status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunCommandError::Io(err));
+            }
+            break;
+        }
+
+        if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            drain_nonblocking_pipe(&mut stdout, &mut out_buf, max_stdout, &mut scratch);
+            if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                stdout = None;
+            }
+        }
+        if (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            drain_nonblocking_pipe(&mut stderr, &mut err_buf, max_stderr, &mut scratch);
+            if (fds[1].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                stderr = None;
             }
         }
     }
 
-    let bytes = reader_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let trimmed = String::from_utf8_lossy(&bytes).trim().to_string();
+    exit_status
+        .map(|status| CommandOutput {
+            status,
+            stdout: out_buf,
+            stderr: err_buf,
+        })
+        .ok_or(RunCommandError::Timeout)
+}
+
+#[cfg(target_os = "linux")]
+fn query_systemctl(args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("systemctl");
+    cmd.args(args).env("LC_ALL", "C");
+    // Do not require `out.status.success()`: `is-enabled`/`is-active` exit non-zero
+    // while printing states like "disabled", "inactive", or "not-found".
+    let out =
+        run_command_with_timeout(&mut cmd, SYSTEMCTL_TIMEOUT, SYSTEMCTL_STDOUT_LIMIT, 0, None)
+            .ok()?;
+    let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if trimmed.is_empty() {
         None
     } else {
@@ -278,12 +486,26 @@ fn query_systemctl(args: &[&str]) -> Option<String> {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 fn run_systemctl(args: &[&str]) -> Result<(), String> {
-    let output = Command::new("systemctl")
-        .args(args)
-        .output()
-        .map_err(|e| format!("could not run systemctl: {e}"))?;
+    let mut cmd = Command::new("systemctl");
+    cmd.args(args);
+    let output = run_command_with_timeout(
+        &mut cmd,
+        SYSTEMCTL_ACTION_TIMEOUT,
+        0,
+        SYSTEMCTL_STDERR_LIMIT,
+        None,
+    )
+    .map_err(|err| match err {
+        RunCommandError::Spawn(e) => format!("could not run systemctl: {e}"),
+        RunCommandError::Timeout => format!(
+            "systemctl timed out after {}s",
+            SYSTEMCTL_ACTION_TIMEOUT.as_secs()
+        ),
+        RunCommandError::Stopped => "systemctl cancelled".to_string(),
+        RunCommandError::Io(e) => format!("systemctl error: {e}"),
+    })?;
     if output.status.success() {
         Ok(())
     } else {
@@ -312,6 +534,9 @@ mod tests {
         assert!(!unit.contains("PrivateDevices=true"));
         assert!(unit.contains("WantedBy=default.target"));
         assert!(unit.contains("ExecStart=\"/opt/my apps/100%%/klickr\""));
+        let dollar_unit = render_systemd_unit(Path::new("/opt/$USER/bad\nline/klickr"));
+        assert!(dollar_unit.contains("ExecStart=\"/opt/$$USER/badline/klickr\""));
+        assert!(!dollar_unit.contains("bad\nline"));
     }
 
     #[test]

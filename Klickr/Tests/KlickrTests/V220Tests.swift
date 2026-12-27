@@ -469,7 +469,7 @@ final class V220Tests: XCTestCase {
     }
 
     func testResolveMonitorStatusPermissionHonesty() {
-        // Both granted, tap failed, no fallback -> error, not permissionRequired.
+        // Both granted, tap absent, no fallback -> permissionRequired (surfaces Restart Required card).
         XCTAssertEqual(
             KeystrokeMonitor.resolveMonitorStatus(
                 isEnabled: true, hasTap: false, hasFallback: false,
@@ -477,9 +477,9 @@ final class V220Tests: XCTestCase {
                 micActive: false, secureInput: false,
                 excludedAppName: nil, tapErrorMessage: nil
             ),
-            .error("Keyboard listener couldn't start. Try restarting Klickr.")
+            .permissionRequired(accessibility: true, inputMonitoring: true)
         )
-        // Both granted, tap failed, fallback listening -> active.
+        // Both granted, tap absent, fallback listening -> still surfaces Restart Required card.
         XCTAssertEqual(
             KeystrokeMonitor.resolveMonitorStatus(
                 isEnabled: true, hasTap: false, hasFallback: true,
@@ -487,7 +487,18 @@ final class V220Tests: XCTestCase {
                 micActive: false, secureInput: false,
                 excludedAppName: nil, tapErrorMessage: nil
             ),
-            .active
+            .permissionRequired(accessibility: true, inputMonitoring: true)
+        )
+        // Explicit non-permission tap error with no fallback -> error.
+        XCTAssertEqual(
+            KeystrokeMonitor.resolveMonitorStatus(
+                isEnabled: true, hasTap: false, hasFallback: false,
+                accessibility: true, inputMonitoring: true,
+                micActive: false, secureInput: false,
+                excludedAppName: nil,
+                tapErrorMessage: "Failed to initialize event tap run loop"
+            ),
+            .error("Failed to initialize event tap run loop")
         )
         // Missing permission still reports permissionRequired.
         XCTAssertEqual(

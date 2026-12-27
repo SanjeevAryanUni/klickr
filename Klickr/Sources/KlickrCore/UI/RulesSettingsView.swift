@@ -194,6 +194,7 @@ public struct RulesSettingsView: View {
                             Section("Running Apps") {
                                 ForEach(running, id: \.bundleId) { app in
                                     Button {
+                                        stopRecordingHotkey()
                                         settings.toggleExclusion(bundleId: app.bundleId)
                                         KeystrokeMonitor.shared.refreshEffectiveStatus()
                                     } label: {
@@ -204,6 +205,7 @@ public struct RulesSettingsView: View {
                             Divider()
                         }
                         Button("Choose Application…") {
+                            stopRecordingHotkey()
                             chooseApplicationToExclude()
                         }
                     } label: {
@@ -288,6 +290,7 @@ public struct RulesSettingsView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Reset Defaults…") {
+                        stopRecordingHotkey()
                         showingResetConfirmation = true
                     }
                     .buttonStyle(.bordered)
@@ -350,6 +353,7 @@ public struct RulesSettingsView: View {
                     Spacer()
 
                     Button("Licenses & Credits…") {
+                        stopRecordingHotkey()
                         showingCreditsSheet = true
                     }
                     .buttonStyle(.bordered)
@@ -365,6 +369,7 @@ public struct RulesSettingsView: View {
     private var footerRow: some View {
         HStack {
             Button {
+                stopRecordingHotkey()
                 KeystrokeMonitor.openAccessibilitySettings()
             } label: {
                 HStack(spacing: 4) {
@@ -475,8 +480,7 @@ public struct RulesSettingsView: View {
                 recordingHint = "Include at least one modifier key (⌘, ⌃, or ⌥)."
                 return nil
             case .accept(let keyCode, let modifiers):
-                settings.hotkeyKeyCode = keyCode
-                settings.hotkeyModifiers = modifiers
+                settings.setHotkey(keyCode: keyCode, modifiers: modifiers)
                 if !settings.hotkeyEnabled {
                     settings.hotkeyEnabled = true
                 }

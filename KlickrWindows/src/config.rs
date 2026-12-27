@@ -95,6 +95,8 @@ pub struct AppConfig {
     pub excluded_exes: Vec<String>,
     #[serde(default = "default_false")]
     pub has_shown_welcome: bool,
+    #[serde(default = "default_false")]
+    pub always_on_top: bool,
     /// Unknown fields from a newer Klickr version, preserved verbatim on
     /// re-save so downgrading never silently destroys newer settings.
     #[serde(flatten)]
@@ -123,6 +125,7 @@ impl Default for AppConfig {
             hotkey_enabled: true,
             excluded_exes: Vec::new(),
             has_shown_welcome: false,
+            always_on_top: false,
             extra: serde_json::Map::new(),
         }
     }
@@ -156,8 +159,10 @@ impl AppConfig {
     /// Loads config from `path`, backing up any corrupt JSON to sibling `.bak` before
     /// falling back to defaults.
     pub fn load_from_path(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => return Self::default(),
         };
         match serde_json::from_slice::<AppConfig>(&bytes) {
             Ok(cfg) => cfg.sanitized(),
@@ -168,11 +173,52 @@ impl AppConfig {
         }
     }
 
+    /// Loads config from `path`, distinguishing missing files from transient read errors.
+    pub fn load_from_path_checked(path: &Path) -> Result<Self, String> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(format!(
+                    "Could not read config file '{}': {err}",
+                    path.display()
+                ));
+            }
+        };
+        match serde_json::from_slice::<AppConfig>(&bytes) {
+            Ok(cfg) => Ok(cfg.sanitized()),
+            Err(_) => {
+                backup_corrupt_config(path, &bytes);
+                Ok(Self::default())
+            }
+        }
+    }
+
+    /// Loads config without modifying or backing up the file on parse errors.
+    /// Ideal for live hot-reload/merge where an external editor may briefly truncate the file.
+    pub fn load_from_path_strict(path: &Path) -> Result<Self, String> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(format!(
+                    "Could not read config file '{}': {err}",
+                    path.display()
+                ));
+            }
+        };
+        serde_json::from_slice::<AppConfig>(&bytes)
+            .map(AppConfig::sanitized)
+            .map_err(|err| format!("Could not parse config file '{}': {err}", path.display()))
+    }
+
     /// Atomically persists sanitized config JSON via sibling temp file + rename.
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
         let sanitized = self.clone().sanitized();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
 
         let json = serde_json::to_vec_pretty(&sanitized)
@@ -198,7 +244,7 @@ impl AppConfig {
             file.flush()?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp_path, path)?;
+            rename_with_retry(&tmp_path, path)?;
             Ok(())
         })();
 
@@ -224,6 +270,27 @@ impl AppConfig {
     }
 }
 
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5u64 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt < 4
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                    ) =>
+            {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 fn backup_corrupt_config(path: &Path, bytes: &[u8]) {
     let bak_name = format!(
         "{}.bak",
@@ -245,6 +312,14 @@ pub fn app_data_dir() -> PathBuf {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             if !appdata.is_empty() {
                 return PathBuf::from(appdata).join("Klickr");
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            if !profile.is_empty() {
+                return PathBuf::from(profile)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("Klickr");
             }
         }
         if let Some(home) = std::env::var_os("HOME") {

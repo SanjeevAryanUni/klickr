@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
@@ -29,6 +29,7 @@ use crate::state::{AppState, AppStatus};
 /// lock-free on the snapshot.
 static HOOK_STATE: RwLock<Option<Arc<AppState>>> = RwLock::new(None);
 static TRACKER_STATE: RwLock<Option<Arc<Mutex<HookTrackerState>>>> = RwLock::new(None);
+static TRACKER_NONEMPTY: AtomicBool = AtomicBool::new(false);
 
 fn hook_state() -> Option<Arc<AppState>> {
     HOOK_STATE.read().ok().and_then(|g| g.clone())
@@ -97,7 +98,6 @@ impl KeyboardHook {
 
                 let mut msg: MSG = std::mem::zeroed();
                 PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
-                let _ = fg_ready_tx.send(());
 
                 // Seed the initial foreground process immediately.
                 update_foreground_exe_from_hwnd(GetForegroundWindow());
@@ -111,6 +111,7 @@ impl KeyboardHook {
                     0,
                     WINEVENT_OUTOFCONTEXT,
                 );
+                let _ = fg_ready_tx.send(());
 
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
@@ -136,10 +137,9 @@ impl KeyboardHook {
                 let tid = GetCurrentThreadId();
                 hook_tid_clone.store(tid, Ordering::Release);
 
-                // Force creation of the thread message queue before signaling ready.
+                // Force creation of the thread message queue before installing the hook.
                 let mut msg: MSG = std::mem::zeroed();
                 PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
-                let _ = hook_ready_tx.send(());
 
                 let hmod = GetModuleHandleW(ptr::null());
                 let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0);
@@ -151,11 +151,13 @@ impl KeyboardHook {
                             err
                         )));
                     }
+                    let _ = hook_ready_tx.send(());
                     return;
                 }
                 if let Some(st) = hook_state() {
                     st.set_hook_error(None);
                 }
+                let _ = hook_ready_tx.send(());
 
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
@@ -228,6 +230,9 @@ impl Drop for KeyboardHook {
 
 /// Resets held-key tracker, active velocity map, and cadence EWMA.
 pub fn reset_tracker() {
+    if !TRACKER_NONEMPTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
     if let Some(lock) = tracker_state() {
         if let Ok(mut guard) = lock.lock() {
             guard.reset();
@@ -298,7 +303,12 @@ fn handle_key_event(vk_code: u16, is_down: bool) {
         let Ok(mut guard) = lock.lock() else {
             return;
         };
-        classify_key_decision(&mut guard, vk_code, is_down, now_sec, &cfg)
+        let res = classify_key_decision(&mut guard, vk_code, is_down, now_sec, &cfg);
+        TRACKER_NONEMPTY.store(
+            !guard.active_velocities.is_empty() || guard.tracker.has_pressed_keys(),
+            Ordering::Release,
+        );
+        res
     };
 
     let Some((decision, vel)) = result else {
@@ -354,9 +364,10 @@ fn classify_key_decision(
                         volume_multiplier: 0.72,
                     })
             } else if decision.group == KeyGroup::Modifier {
-                // Fresh classifier: modifier presses get a neutral velocity
-                // without feeding the typing-cadence EWMA.
-                VelocityClassifier::default().classify(
+                // Fresh classifier seeded by timestamp: modifier presses get a neutral
+                // velocity without feeding the typing-cadence EWMA or repeating identical jitter.
+                let seed = (now_sec * 1000.0) as u64 ^ (vk_code as u64).wrapping_mul(0x9E37_79B9);
+                VelocityClassifier::new(seed).classify(
                     now_sec,
                     decision.group,
                     cfg.velocity_mode,
@@ -370,7 +381,7 @@ fn classify_key_decision(
                     cfg.sensitivity,
                 )
             };
-            if !decision.is_repeat {
+            if !decision.is_repeat && vk_code != klickr::keygroup::vk::CAPITAL {
                 state.active_velocities.insert(vk_code, vel);
             }
             Some((decision, vel))
@@ -389,15 +400,20 @@ fn classify_key_decision(
     }
 }
 
-fn is_lock_screen_exe(exe_name: &str) -> bool {
-    exe_name.trim().eq_ignore_ascii_case("lockapp.exe")
+fn is_secure_or_lock_exe(exe_name: &str) -> bool {
+    let trimmed = exe_name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("lockapp.exe")
+        || trimmed.eq_ignore_ascii_case("winlogon.exe")
+        || trimmed.eq_ignore_ascii_case("consent.exe")
 }
 
 fn handle_foreground_exe_update(
     exe_name: &str,
     tracker_lock: Option<&Mutex<HookTrackerState>>,
 ) -> bool {
-    if is_lock_screen_exe(exe_name) {
+    if is_secure_or_lock_exe(exe_name) {
+        TRACKER_NONEMPTY.store(false, Ordering::Release);
         if let Some(lock) = tracker_lock {
             if let Ok(mut guard) = lock.lock() {
                 guard.reset();
@@ -413,6 +429,7 @@ fn update_foreground_exe_from_hwnd(hwnd: HWND) {
         return;
     };
     if hwnd.is_null() {
+        reset_tracker();
         state.set_fg_exe_name(String::new());
         return;
     }
@@ -423,12 +440,23 @@ fn update_foreground_exe_from_hwnd(hwnd: HWND) {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
     if pid == 0 {
+        reset_tracker();
         state.set_fg_exe_name(String::new());
         return;
     }
+    // Ignore Klickr's own window so opening the popover never flips excluded-app state.
+    if pid == unsafe { GetCurrentProcessId() } {
+        return;
+    }
 
-    let exe_name = query_process_basename(pid).unwrap_or_default();
-    // Clear held keys on Win+L lock screen transition so unlock never fires stale releases.
+    let Some(exe_name) = query_process_basename(pid) else {
+        // Elevated/protected apps (UAC, Admin windows) deny OpenProcess; reset held keys
+        // so transitions across Secure Desktop never leave stale presses, while keeping
+        // the prior `fg_exe_name` intact.
+        reset_tracker();
+        return;
+    };
+    // Clear held keys on Win+L / Ctrl+Alt+Del / UAC Secure Desktop transitions.
     let tracker = tracker_state();
     handle_foreground_exe_update(&exe_name, tracker.as_deref());
     state.set_fg_exe_name(exe_name);
@@ -524,11 +552,13 @@ mod tests {
 
     #[test]
     fn lockapp_foreground_transition_resets_held_keys_for_clean_unlock() {
-        assert!(is_lock_screen_exe("lockapp.exe"));
-        assert!(is_lock_screen_exe("LockApp.exe"));
-        assert!(is_lock_screen_exe("  LOCKAPP.EXE  "));
-        assert!(!is_lock_screen_exe("notepad.exe"));
-        assert!(!is_lock_screen_exe(""));
+        assert!(is_secure_or_lock_exe("lockapp.exe"));
+        assert!(is_secure_or_lock_exe("LockApp.exe"));
+        assert!(is_secure_or_lock_exe("  LOCKAPP.EXE  "));
+        assert!(is_secure_or_lock_exe("winlogon.exe"));
+        assert!(is_secure_or_lock_exe("consent.exe"));
+        assert!(is_secure_or_lock_exe(""));
+        assert!(!is_secure_or_lock_exe("notepad.exe"));
 
         let cfg = AppConfig::default();
         let lock = Mutex::new(HookTrackerState::new());

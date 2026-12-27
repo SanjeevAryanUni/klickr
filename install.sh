@@ -60,12 +60,16 @@ rollback_linux_install() {
         return 0
     fi
     echo "Error encountered during Linux install; restoring previous Klickr files..." >&2
-    if [[ -n "$LINUX_BACKUP_BIN" && -f "$LINUX_BACKUP_BIN" && -n "$LINUX_DEST_BIN" ]]; then
+    if [[ -n "$LINUX_BACKUP_BIN" && ( -e "$LINUX_BACKUP_BIN" || -L "$LINUX_BACKUP_BIN" ) && -n "$LINUX_DEST_BIN" ]]; then
         mv -f "$LINUX_BACKUP_BIN" "$LINUX_DEST_BIN" 2>/dev/null || true
+    elif [[ "${LINUX_CREATED_NEW_BIN:-false}" == true && -n "$LINUX_DEST_BIN" ]]; then
+        rm -f "$LINUX_DEST_BIN" 2>/dev/null || true
     fi
-    if [[ -n "$LINUX_BACKUP_PACKS" && -d "$LINUX_BACKUP_PACKS" && -n "$LINUX_DEST_PACKS" ]]; then
+    if [[ -n "$LINUX_BACKUP_PACKS" && ( -e "$LINUX_BACKUP_PACKS" || -L "$LINUX_BACKUP_PACKS" ) && -n "$LINUX_DEST_PACKS" ]]; then
         rm -rf "$LINUX_DEST_PACKS" 2>/dev/null || true
         mv -f "$LINUX_BACKUP_PACKS" "$LINUX_DEST_PACKS" 2>/dev/null || true
+    elif [[ "${LINUX_CREATED_NEW_PACKS:-false}" == true && -n "$LINUX_DEST_PACKS" ]]; then
+        rm -rf "$LINUX_DEST_PACKS" 2>/dev/null || true
     fi
     if [[ -n "$LINUX_STAGING_BIN" ]]; then
         rm -f "$LINUX_STAGING_BIN" 2>/dev/null || true
@@ -86,6 +90,8 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -473,6 +479,10 @@ install_linux() {
         exit 1
     fi
 
+    LINUX_ROLLBACK_ACTIVE=true
+    LINUX_CREATED_NEW_BIN=false
+    LINUX_CREATED_NEW_PACKS=false
+
     if command -v systemctl >/dev/null 2>&1; then
         if systemctl --user is-active --quiet klickr.service 2>/dev/null; then
             LINUX_SERVICE_WAS_ACTIVE=true
@@ -500,7 +510,6 @@ install_linux() {
     LINUX_DEST_PACKS="$dest_packs"
     LINUX_BACKUP_PACKS="$backup_packs"
     LINUX_STAGING_PACKS="$staging_packs"
-    LINUX_ROLLBACK_ACTIVE=true
 
     cp "$src_bin" "$staging_bin"
     chmod 0755 "$staging_bin"
@@ -511,18 +520,22 @@ install_linux() {
     if [[ -e "$dest_bin" || -L "$dest_bin" ]]; then
         rm -f "$backup_bin"
         mv "$dest_bin" "$backup_bin"
+    else
+        LINUX_CREATED_NEW_BIN=true
     fi
     mv "$staging_bin" "$dest_bin"
 
-    if [[ -d "$dest_packs" ]]; then
+    if [[ -e "$dest_packs" || -L "$dest_packs" ]]; then
         rm -rf "$backup_packs"
         mv "$dest_packs" "$backup_packs"
+    else
+        LINUX_CREATED_NEW_PACKS=true
     fi
     mv "$staging_packs" "$dest_packs"
 
+    LINUX_ROLLBACK_ACTIVE=false
     rm -f "$backup_bin"
     rm -rf "$backup_packs"
-    LINUX_ROLLBACK_ACTIVE=false
 
     echo "Installed user binary to ${dest_bin}."
     echo "Installed sound packs to ${dest_packs}."

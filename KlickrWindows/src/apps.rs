@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -49,6 +50,16 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return 1;
     }
     if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let mut cloaked: u32 = 0;
+    let hr = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        (&mut cloaked as *mut u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+    );
+    if hr == 0 && cloaked != 0 {
         return 1;
     }
 

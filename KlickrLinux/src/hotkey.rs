@@ -27,6 +27,20 @@ impl MuteHotkeyTracker {
         self.right_shift = false;
     }
 
+    #[allow(dead_code)]
+    pub fn set_modifiers(
+        &mut self,
+        left_ctrl: bool,
+        right_ctrl: bool,
+        left_shift: bool,
+        right_shift: bool,
+    ) {
+        self.left_ctrl = left_ctrl;
+        self.right_ctrl = right_ctrl;
+        self.left_shift = left_shift;
+        self.right_shift = right_shift;
+    }
+
     /// Processes a mapped Windows `VK_*` key event.
     /// Returns `true` exactly once when `Ctrl+Shift+M` is freshly pressed.
     pub fn process(&mut self, vk_code: u16, is_down: bool, is_repeat: bool) -> bool {

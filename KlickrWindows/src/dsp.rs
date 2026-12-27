@@ -12,6 +12,7 @@ use crate::pack::SoundPack;
 use crate::velocity::{compute_gain, VelocityTier};
 
 pub const VOICE_COUNT: usize = 16;
+pub const DEMO_VOICE_COUNT: usize = 8;
 const MAX_BUFFER_SECONDS: u32 = 10;
 const MASTER_HEADROOM: f32 = 0.82; // ~-1.7 dB headroom before soft tanh limiter
 const OUTPUT_CEILING: f32 = 0.98; // ~-0.18 dBFS true-peak ceiling after tanh saturation
@@ -151,8 +152,18 @@ pub struct LoadedPack {
 
 impl LoadedPack {
     pub fn from_pack(pack: &SoundPack) -> Option<Self> {
+        Self::from_pack_with_cancel(pack, || false)
+    }
+
+    pub fn from_pack_with_cancel(
+        pack: &SoundPack,
+        should_cancel: impl Fn() -> bool,
+    ) -> Option<Self> {
         let mut cache: HashMap<PathBuf, Arc<PcmBuffer>> = HashMap::new();
         let mut load_cached = |path: PathBuf| -> Option<Arc<PcmBuffer>> {
+            if should_cancel() {
+                return None;
+            }
             if let Some(existing) = cache.get(&path) {
                 return Some(Arc::clone(existing));
             }
@@ -165,26 +176,39 @@ impl LoadedPack {
         let mut release = HashMap::new();
 
         for group in KeyGroup::ALL {
-            let press_list: Vec<Arc<PcmBuffer>> = pack
-                .sound_paths(group, KeyPhase::Press)
-                .into_iter()
-                .filter_map(&mut load_cached)
-                .collect();
+            if should_cancel() {
+                return None;
+            }
+            let press_paths = pack.sound_paths(group, KeyPhase::Press);
+            let mut press_list = Vec::with_capacity(press_paths.len());
+            for path in press_paths {
+                if should_cancel() {
+                    return None;
+                }
+                if let Some(buf) = load_cached(path) {
+                    press_list.push(buf);
+                }
+            }
             if !press_list.is_empty() {
                 press.insert(group, press_list);
             }
 
-            let release_list: Vec<Arc<PcmBuffer>> = pack
-                .sound_paths(group, KeyPhase::Release)
-                .into_iter()
-                .filter_map(&mut load_cached)
-                .collect();
+            let release_paths = pack.sound_paths(group, KeyPhase::Release);
+            let mut release_list = Vec::with_capacity(release_paths.len());
+            for path in release_paths {
+                if should_cancel() {
+                    return None;
+                }
+                if let Some(buf) = load_cached(path) {
+                    release_list.push(buf);
+                }
+            }
             if !release_list.is_empty() {
                 release.insert(group, release_list);
             }
         }
 
-        if press.is_empty() {
+        if should_cancel() || press.is_empty() {
             return None;
         }
 
@@ -314,13 +338,35 @@ impl Voice {
         self.active = true;
     }
 
-    fn next_sample(&mut self, output_rate: f64) -> Option<(f32, f32)> {
+    fn fade_out(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(previous) = self.buffer.take() {
+            self.fade_buffer = Some(previous);
+            self.fade_position = self.position;
+            self.fade_rate = self.rate;
+            self.fade_gain_l = self.gain_l;
+            self.fade_gain_r = self.gain_r;
+            self.fade_remaining = STEAL_FADE_SAMPLES;
+        }
+        if self.fade_buffer.is_none() || self.fade_remaining == 0 {
+            self.active = false;
+        }
+    }
+
+    fn next_sample(
+        &mut self,
+        output_rate: f64,
+        retired: &mut Vec<Arc<PcmBuffer>>,
+    ) -> Option<(f32, f32)> {
         if !self.active {
             return None;
         }
 
         let mut out = (0.0f32, 0.0f32);
         let mut produced = false;
+        let mut main_done = self.buffer.is_none();
 
         // Disjoint field borrows: no Arc clone (atomic refcount) per sample.
         let main_sample = match &self.buffer {
@@ -345,11 +391,13 @@ impl Voice {
                     .map(|buf| self.position >= buf.frame_count() as f64)
                     .unwrap_or(true);
                 if exhausted {
-                    self.buffer = None;
+                    main_done = true;
+                    try_retire(&mut self.buffer, retired);
                 }
             }
             None => {
-                self.buffer = None;
+                main_done = true;
+                try_retire(&mut self.buffer, retired);
             }
         }
 
@@ -374,11 +422,11 @@ impl Voice {
             }
             self.fade_remaining -= 1;
             if self.fade_remaining == 0 {
-                self.fade_buffer = None;
+                try_retire(&mut self.fade_buffer, retired);
             }
         }
 
-        if self.buffer.is_none() && self.fade_remaining == 0 {
+        if main_done && self.fade_remaining == 0 {
             self.active = false;
         }
         if produced {
@@ -591,11 +639,31 @@ struct RoundRobinState {
     last_index: Option<usize>,
 }
 
+/// Pre-reserved capacity for buffers retired by the audio thread between non-RT drains.
+/// Total live voice buffer slots = (VOICE_COUNT + DEMO_VOICE_COUNT + 1) * 2 = 50.
+const RETIRED_BUFFER_CAPACITY: usize = 128;
+
+/// Moves `slot` into `retired` without dropping or reallocating.
+/// If `retired` is already full, leaves the `Arc` parked in `slot` so the
+/// audio thread still never deallocates; the next non-RT drain collects it.
+#[inline]
+fn try_retire(slot: &mut Option<Arc<PcmBuffer>>, retired: &mut Vec<Arc<PcmBuffer>>) {
+    if slot.is_some() && retired.len() < retired.capacity() {
+        if let Some(buf) = slot.take() {
+            retired.push(buf);
+        }
+    }
+}
+
 struct MixerState {
     active_pack: Option<Arc<LoadedPack>>,
     voices: [Voice; VOICE_COUNT],
     preview_voice: Voice,
     round_robin: [RoundRobinState; 12], // 6 groups * 2 phases
+    demo_pack: Option<Arc<LoadedPack>>,
+    demo_voices: [Voice; DEMO_VOICE_COUNT],
+    demo_round_robin: [RoundRobinState; 12],
+    retired_buffers: Vec<Arc<PcmBuffer>>,
     tone_balance: f32,
     reverb_mix: f32,
     reverb: StereoReverb,
@@ -614,6 +682,10 @@ impl MixerState {
             voices: std::array::from_fn(|_| Voice::default()),
             preview_voice: Voice::default(),
             round_robin: [RoundRobinState::default(); 12],
+            demo_pack: None,
+            demo_voices: std::array::from_fn(|_| Voice::default()),
+            demo_round_robin: [RoundRobinState::default(); 12],
+            retired_buffers: Vec::with_capacity(RETIRED_BUFFER_CAPACITY),
             tone_balance: 0.0,
             reverb_mix: 0.0,
             reverb: StereoReverb::new(),
@@ -629,6 +701,7 @@ impl MixerState {
     fn is_idle(&self) -> bool {
         !self.voices.iter().any(|v| v.active)
             && !self.preview_voice.active
+            && !self.demo_voices.iter().any(|v| v.active)
             && !self.reverb.tail_active
     }
 
@@ -694,40 +767,55 @@ impl MixerState {
         g * 2 + p
     }
 
-    fn pick_round_robin(&mut self, group: KeyGroup, phase: KeyPhase, count: usize) -> usize {
+    fn pick_round_robin_in(
+        rr: &mut [RoundRobinState; 12],
+        rng_roll: u64,
+        group: KeyGroup,
+        phase: KeyPhase,
+        count: usize,
+    ) -> usize {
         if count <= 1 {
             return 0;
         }
         let slot = Self::round_robin_slot(group, phase);
-        let state = self.round_robin[slot];
+        let state = rr[slot];
         let mut idx = state.next_index % count;
-        if count >= 3 && (self.next_u64() % 3 == 0) {
+        if count >= 3 && rng_roll.is_multiple_of(3) {
             idx = (idx + 1) % count;
         }
         if Some(idx) == state.last_index {
             idx = (idx + 1) % count;
         }
-        self.round_robin[slot] = RoundRobinState {
+        rr[slot] = RoundRobinState {
             next_index: (idx + 1) % count,
             last_index: Some(idx),
         };
         idx
     }
 
-    fn allocate_voice_index(&self) -> usize {
-        if let Some((idx, _)) = self.voices.iter().enumerate().find(|(_, v)| !v.active) {
+    fn pick_round_robin(&mut self, group: KeyGroup, phase: KeyPhase, count: usize) -> usize {
+        let roll = self.next_u64();
+        Self::pick_round_robin_in(&mut self.round_robin, roll, group, phase, count)
+    }
+
+    fn allocate_voice_index_in(voices: &[Voice]) -> usize {
+        if let Some((idx, _)) = voices.iter().enumerate().find(|(_, v)| !v.active) {
             return idx;
         }
         // Voice stealing: evict the oldest active voice.
         let mut oldest_idx = 0;
         let mut oldest_seq = u64::MAX;
-        for (idx, voice) in self.voices.iter().enumerate() {
+        for (idx, voice) in voices.iter().enumerate() {
             if voice.start_seq < oldest_seq {
                 oldest_seq = voice.start_seq;
                 oldest_idx = idx;
             }
         }
         oldest_idx
+    }
+
+    fn allocate_voice_index(&self) -> usize {
+        Self::allocate_voice_index_in(&self.voices)
     }
 }
 
@@ -756,10 +844,49 @@ impl Mixer {
     }
 
     pub fn set_pack(&self, pack: Arc<LoadedPack>) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.active_pack = Some(pack);
+        let (old, trash) = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            let old = guard.active_pack.replace(pack);
             guard.round_robin = [RoundRobinState::default(); 12];
+            let trash = Self::take_retired_locked(&mut guard);
+            (old, trash)
+        };
+        drop((old, trash));
+    }
+
+    fn take_retired_locked(state: &mut MixerState) -> Vec<Arc<PcmBuffer>> {
+        let mut trash = Vec::new();
+        if !state.retired_buffers.is_empty() {
+            trash.append(&mut state.retired_buffers);
         }
+        // Sweep any buffers left parked on inactive voices after a full-queue burst.
+        for v in state
+            .voices
+            .iter_mut()
+            .chain(state.demo_voices.iter_mut())
+            .chain(std::iter::once(&mut state.preview_voice))
+        {
+            if !v.active {
+                if let Some(b) = v.buffer.take() {
+                    trash.push(b);
+                }
+                if let Some(b) = v.fade_buffer.take() {
+                    trash.push(b);
+                }
+            }
+        }
+        trash
+    }
+
+    /// Drops retired PCM buffers outside the mixer lock on a non-RT thread.
+    pub fn drain_retired(&self) {
+        let trash = match self.state.lock() {
+            Ok(mut guard) => Self::take_retired_locked(&mut guard),
+            Err(_) => return,
+        };
+        drop(trash);
     }
 
     pub fn active_pack_id(&self) -> Option<String> {
@@ -910,25 +1037,29 @@ impl Mixer {
             0.0
         };
 
-        let Ok(mut guard) = self.state.lock() else {
-            return;
-        };
-        let Some(pack) = guard.active_pack.clone() else {
-            return;
-        };
-        let buffers = pack.buffers_for(group, phase);
-        if buffers.is_empty() {
-            return;
-        }
+        let trash = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            let Some(pack) = guard.active_pack.clone() else {
+                return;
+            };
+            let buffers = pack.buffers_for(group, phase);
+            if buffers.is_empty() {
+                return;
+            }
 
-        let idx = guard.pick_round_robin(group, phase, buffers.len());
-        let buf = Arc::clone(&buffers[idx]);
-        let rate = guard.next_pitch_rate(tier, phase, config.pitch_variation);
-        let voice_idx = guard.allocate_voice_index();
-        guard.seq = guard.seq.wrapping_add(1);
-        let seq = guard.seq;
-        guard.voices[voice_idx].start(buf, rate, pan, gain, seq);
-        guard.record_telemetry_locked(group, phase, tier, volume_multiplier, timestamp_sec);
+            let idx = guard.pick_round_robin(group, phase, buffers.len());
+            let buf = Arc::clone(&buffers[idx]);
+            let rate = guard.next_pitch_rate(tier, phase, config.pitch_variation);
+            let voice_idx = guard.allocate_voice_index();
+            guard.seq = guard.seq.wrapping_add(1);
+            let seq = guard.seq;
+            guard.voices[voice_idx].start(buf, rate, pan, gain, seq);
+            guard.record_telemetry_locked(group, phase, tier, volume_multiplier, timestamp_sec);
+            Self::take_retired_locked(&mut guard)
+        };
+        drop(trash);
     }
 
     /// Plays a buffer on the isolated preview slot without disturbing the active pack or typing voices.
@@ -937,11 +1068,139 @@ impl Mixer {
             return;
         }
         let gain = volume.clamp(0.0, 1.0) as f32;
-        if let Ok(mut guard) = self.state.lock() {
+        let trash = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
             guard.seq = guard.seq.wrapping_add(1);
             let seq = guard.seq;
             guard.preview_voice.start(buffer, 1.0, 0.0, gain, seq);
+            Self::take_retired_locked(&mut guard)
+        };
+        drop(trash);
+    }
+
+    /// Clears the active typing pack (used when the last installed pack is deleted).
+    pub fn clear_pack(&self) {
+        let (old, trash) = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            let old = guard.active_pack.take();
+            guard.round_robin = [RoundRobinState::default(); 12];
+            let trash = Self::take_retired_locked(&mut guard);
+            (old, trash)
+        };
+        drop((old, trash));
+    }
+
+    /// Cheap snapshot of the currently loaded typing pack (for zero-decode single-pack demos).
+    pub fn active_pack(&self) -> Option<Arc<LoadedPack>> {
+        self.state.lock().ok()?.active_pack.as_ref().map(Arc::clone)
+    }
+
+    /// Installs an isolated pack for multi-voice Text Demo / Tour playback without touching `active_pack`.
+    pub fn set_demo_pack(&self, pack: Arc<LoadedPack>) {
+        let (old, trash) = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            let old = guard.demo_pack.replace(pack);
+            guard.demo_round_robin = [RoundRobinState::default(); 12];
+            let trash = Self::take_retired_locked(&mut guard);
+            (old, trash)
+        };
+        drop((old, trash));
+    }
+
+    /// Releases the isolated demo pack buffer immediately (freeing memory after stop/finish).
+    pub fn clear_demo_pack(&self) {
+        let (old, trash) = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            let old = guard.demo_pack.take();
+            guard.demo_round_robin = [RoundRobinState::default(); 12];
+            let trash = Self::take_retired_locked(&mut guard);
+            (old, trash)
+        };
+        drop((old, trash));
+    }
+
+    /// Gracefully fades out all active demo voices (~2 ms) for click-free Stop/Skip transitions.
+    pub fn fade_out_demo_voices(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            for voice in &mut guard.demo_voices {
+                voice.fade_out();
+            }
         }
+    }
+
+    /// Triggers a keystroke on the isolated demo voice pool.
+    /// Bypasses `config.is_enabled` (mute) so demos always audition, while respecting
+    /// `volume`, `release_enabled`, `release_volume`, `spatial_audio`, `spatial_width`,
+    /// `pitch_variation`, `tone_balance`, and `reverb_mix`. Never mutates typing telemetry.
+    pub fn trigger_demo_key(
+        &self,
+        group: KeyGroup,
+        phase: KeyPhase,
+        tier: VelocityTier,
+        vk_code: u16,
+        volume_multiplier: f64,
+        config: &AppConfig,
+    ) {
+        if !config.volume.is_finite() || config.volume <= 0.001 {
+            return;
+        }
+        if phase == KeyPhase::Release && !config.release_enabled {
+            return;
+        }
+        let gain = compute_gain(
+            config.volume,
+            tier,
+            volume_multiplier,
+            config.release_volume,
+            phase == KeyPhase::Release,
+        );
+        if gain <= 0.0005 {
+            return;
+        }
+        let pan = if config.spatial_audio && config.spatial_width.is_finite() {
+            KeyGroup::pan_position(vk_code) * config.spatial_width.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+
+        let trash = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            let Some(pack) = guard.demo_pack.as_ref().map(Arc::clone) else {
+                return;
+            };
+            let buffers = pack.buffers_for(group, phase);
+            if buffers.is_empty() {
+                return;
+            }
+
+            let buf_len = buffers.len();
+            let roll = guard.next_u64();
+            let rr_idx = MixerState::pick_round_robin_in(
+                &mut guard.demo_round_robin,
+                roll,
+                group,
+                phase,
+                buf_len,
+            );
+            let buf = Arc::clone(&buffers[rr_idx]);
+            let rate = guard.next_pitch_rate(tier, phase, config.pitch_variation);
+            let voice_idx = MixerState::allocate_voice_index_in(&guard.demo_voices);
+            guard.seq = guard.seq.wrapping_add(1);
+            let seq = guard.seq;
+            guard.demo_voices[voice_idx].start(buf, rate, pan, gain, seq);
+            Self::take_retired_locked(&mut guard)
+        };
+        drop(trash);
     }
 
     /// Renders interleaved audio frames directly into `out`.
@@ -1015,13 +1274,23 @@ impl Mixer {
             let mut sum_l = 0.0f32;
             let mut sum_r = 0.0f32;
 
-            for voice in &mut state.voices {
-                if let Some((l, r)) = voice.next_sample(sr) {
+            let state_ref = &mut *state;
+            for voice in &mut state_ref.voices {
+                if let Some((l, r)) = voice.next_sample(sr, &mut state_ref.retired_buffers) {
                     sum_l += l;
                     sum_r += r;
                 }
             }
-            if let Some((l, r)) = state.preview_voice.next_sample(sr) {
+            for voice in &mut state_ref.demo_voices {
+                if let Some((l, r)) = voice.next_sample(sr, &mut state_ref.retired_buffers) {
+                    sum_l += l;
+                    sum_r += r;
+                }
+            }
+            if let Some((l, r)) = state_ref
+                .preview_voice
+                .next_sample(sr, &mut state_ref.retired_buffers)
+            {
                 sum_l += l;
                 sum_r += r;
             }
@@ -1593,8 +1862,11 @@ mod tests {
     #[test]
     fn stolen_voice_fades_out_instead_of_cutting() {
         let mut voice = Voice::default();
+        let mut retired = Vec::with_capacity(4);
         voice.start(make_dc_buffer(48_000, 4096, 0.8), 1.0, 0.0, 1.0, 1);
-        let (before_l, _) = voice.next_sample(48_000.0).expect("first voice sample");
+        let (before_l, _) = voice
+            .next_sample(48_000.0, &mut retired)
+            .expect("first voice sample");
         assert!(before_l > 0.5);
 
         // Steal with a silent buffer: output must be the old voice decaying
@@ -1602,7 +1874,7 @@ mod tests {
         voice.start(make_dc_buffer(48_000, 4096, 0.0), 1.0, 0.0, 1.0, 2);
         let mut prev = before_l;
         let mut samples = 0usize;
-        while let Some((l, _)) = voice.next_sample(48_000.0) {
+        while let Some((l, _)) = voice.next_sample(48_000.0, &mut retired) {
             assert!(
                 l <= prev + 1e-6,
                 "fade must decay monotonically: {prev} -> {l}"
@@ -1618,6 +1890,54 @@ mod tests {
             }
         }
         assert!(prev.abs() < 0.02, "fade should reach ~silence, got {prev}");
+    }
+
+    #[test]
+    fn render_retires_sole_arc_without_dropping_until_drained() {
+        let mixer = Mixer::new();
+        let buf = make_dc_buffer(48_000, 32, 0.25);
+        let weak = Arc::downgrade(&buf);
+        mixer.trigger_preview(buf, 0.8);
+        let mut out = vec![0.0f32; 256 * 2];
+        mixer.render(&mut out, 2, 48_000);
+        assert!(mixer.is_idle());
+        assert!(
+            weak.upgrade().is_some(),
+            "audio render must not drop last Arc<PcmBuffer>"
+        );
+        {
+            let guard = mixer.state.lock().unwrap();
+            assert_eq!(guard.retired_buffers.len(), 1);
+        }
+        mixer.drain_retired();
+        assert!(weak.upgrade().is_none());
+        let guard = mixer.state.lock().unwrap();
+        assert_eq!(guard.retired_buffers.capacity(), RETIRED_BUFFER_CAPACITY);
+    }
+
+    #[test]
+    fn render_parks_buffer_when_retired_capacity_full_and_stays_idle() {
+        let mixer = Mixer::new();
+        let buf = make_dc_buffer(48_000, 16, 0.3);
+        let weak = Arc::downgrade(&buf);
+        {
+            let mut guard = mixer.state.lock().unwrap();
+            let filler = make_dc_buffer(48_000, 4, 0.0);
+            for _ in 0..RETIRED_BUFFER_CAPACITY {
+                guard.retired_buffers.push(Arc::clone(&filler));
+            }
+            guard.preview_voice.start(buf, 1.0, 0.0, 0.8, 99);
+        }
+        let mut out = vec![0.0f32; 128 * 2];
+        mixer.render(&mut out, 2, 48_000);
+        assert!(mixer.is_idle());
+        assert!(weak.upgrade().is_some());
+        {
+            let guard = mixer.state.lock().unwrap();
+            assert_eq!(guard.retired_buffers.capacity(), RETIRED_BUFFER_CAPACITY);
+        }
+        mixer.drain_retired();
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
@@ -1659,5 +1979,96 @@ mod tests {
             contended[62]
         );
         assert!(contended.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn demo_voices_are_isolated_respect_release_and_fade_cleanly() {
+        let mixer = Mixer::new();
+        let typing_pack = make_single_pack("typing", make_dc_buffer(48_000, 1024, 0.4));
+        let demo_pack = make_single_pack("demo", make_dc_buffer(48_000, 1024, 0.8));
+        mixer.set_pack(Arc::clone(&typing_pack));
+        mixer.set_demo_pack(Arc::clone(&demo_pack));
+
+        let cfg = AppConfig {
+            is_enabled: false, // demo must bypass mute
+            volume: 0.85,
+            release_enabled: false, // demo must still respect release_enabled
+            spatial_audio: true,
+            spatial_width: 1.0,
+            pitch_variation: false,
+            ..AppConfig::default()
+        };
+
+        // Release stays silent when release_enabled is false.
+        mixer.trigger_demo_key(
+            KeyGroup::Alpha,
+            KeyPhase::Release,
+            VelocityTier::Medium,
+            vk::A,
+            0.8,
+            &cfg,
+        );
+        let mut out = [0.0f32; 128];
+        mixer.render(&mut out, 2, 48_000);
+        assert!(out.iter().all(|s| s.abs() < 1e-6));
+
+        // Press bypasses mute, pans left for 'A', and keeps typing voices/telemetry untouched.
+        mixer.trigger_demo_key(
+            KeyGroup::Alpha,
+            KeyPhase::Press,
+            VelocityTier::Hard,
+            vk::A,
+            1.0,
+            &cfg,
+        );
+        assert_eq!(mixer.active_voice_count(), 0);
+        assert!(mixer.telemetry().is_none());
+        mixer.render(&mut out, 2, 48_000);
+        assert!(out[0].abs() > out[1].abs(), "expected left pan for vk::A");
+
+        // Fading out settles back to idle cleanly.
+        mixer.fade_out_demo_voices();
+        let mut tail = [0.0f32; 512];
+        mixer.render(&mut tail, 2, 48_000);
+        assert!(tail[510].abs() < 1e-5);
+        assert!(mixer.state.lock().unwrap().is_idle());
+
+        // Clearing demo pack frees its Arc without dropping active_pack.
+        let weak_demo = Arc::downgrade(&demo_pack);
+        drop(demo_pack);
+        mixer.clear_demo_pack();
+        assert!(weak_demo.upgrade().is_none());
+        assert_eq!(mixer.active_pack_id().as_deref(), Some("typing"));
+    }
+
+    #[test]
+    fn demo_voice_stealing_caps_at_demo_voice_count() {
+        let mixer = Mixer::new();
+        mixer.set_demo_pack(make_single_pack("demo", make_dc_buffer(48_000, 4096, 0.2)));
+        let cfg = AppConfig {
+            volume: 0.7,
+            pitch_variation: false,
+            ..AppConfig::default()
+        };
+        for _ in 0..(DEMO_VOICE_COUNT * 2) {
+            mixer.trigger_demo_key(
+                KeyGroup::Alpha,
+                KeyPhase::Press,
+                VelocityTier::Medium,
+                vk::G,
+                0.7,
+                &cfg,
+            );
+        }
+        let guard = mixer.state.lock().unwrap();
+        let active = guard.demo_voices.iter().filter(|v| v.active).count();
+        assert_eq!(active, DEMO_VOICE_COUNT);
+    }
+
+    #[test]
+    fn loaded_pack_with_cancel_aborts_immediately() {
+        let packs = crate::pack::load_all_packs();
+        let first = packs.first().expect("at least one real pack");
+        assert!(LoadedPack::from_pack_with_cancel(first, || true).is_none());
     }
 }

@@ -231,6 +231,9 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
         } catch {
             throw PackLibraryError.invalidManifest(error.localizedDescription)
         }
+        if Int64(manifestData.count) > Self.maxManifestBytes {
+            throw PackLibraryError.invalidManifest("manifest.json exceeds 2 MB.")
+        }
 
         var pack: SoundPack
         do {
@@ -497,17 +500,22 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
         wasSelected: Bool = false,
         undoWindow: TimeInterval = 5.0
     ) throws -> PackDeletionRollback {
-        commitPendingRemoval()
-
         let rollback = try stageCustomPackRemoval(id: id, wasSelected: wasSelected)
         let workItem = DispatchWorkItem { [weak self] in
             self?.commitPendingRemovalIfMatching(id: rollback.id)
         }
 
         lock.lock()
+        let previousRollback = currentPendingRollback
+        let previousWorkItem = pendingCommitWorkItem
         currentPendingRollback = rollback
         pendingCommitWorkItem = workItem
         lock.unlock()
+
+        previousWorkItem?.cancel()
+        if let previousRollback {
+            commitRemovedCustomPack(previousRollback)
+        }
 
         publishPendingRollback(rollback)
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, undoWindow), execute: workItem)
@@ -570,7 +578,8 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
             throw PackLibraryError.invalidPackID(id)
         }
 
-        if let existing = currentPacks().first(where: { $0.id.lowercased() == id.lowercased() }), !existing.isCustom {
+        let existing = currentPacks().first(where: { $0.id.lowercased() == id.lowercased() })
+        if let existing, !existing.isCustom {
             throw PackLibraryError.builtInPackProtected(existing.id)
         }
 
@@ -582,6 +591,15 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
         }
 
         let resolvedRoot = customRoot.resolvingSymlinksInPath().standardizedFileURL
+
+        if let loadedURL = existing?.directoryURL?.standardizedFileURL,
+           SoundPack.isStrictlyInside(loadedURL, directory: resolvedRoot),
+           let values = try? loadedURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+           values.isSymbolicLink != true,
+           values.isDirectory == true {
+            return loadedURL
+        }
+
         let targetURL = resolvedRoot.appendingPathComponent(id, isDirectory: true).standardizedFileURL
         guard SoundPack.isStrictlyInside(targetURL, directory: resolvedRoot) else {
             throw PackLibraryError.invalidPackID(id)
@@ -703,13 +721,18 @@ public final class PackLibrary: ObservableObject, @unchecked Sendable {
         }
 
         if let sounds = pack.sounds {
+            // Align with Windows/Linux pack validation: verify every path is safe and
+            // require at least one playable audio entry under a known KeyGroup press key.
             var hasPressAudio = false
-            for paths in sounds.press.values {
+            for (groupKey, paths) in sounds.press {
+                let isKnownGroup = KeyGroup(rawValue: groupKey) != nil
                 for relPath in paths {
                     guard SoundPack.resolveSafeURL(relativePath: relPath, in: root) != nil else {
                         throw PackLibraryError.invalidPath(relPath)
                     }
-                    hasPressAudio = true
+                    if isKnownGroup {
+                        hasPressAudio = true
+                    }
                     appendPath(relPath)
                 }
             }

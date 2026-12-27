@@ -95,10 +95,15 @@ impl Default for VelocityClassifier {
 
 impl VelocityClassifier {
     pub fn new(seed: u64) -> Self {
+        let seeded = seed.wrapping_add(0x6A09_E667_F3BC_C909);
         Self {
             last_keystroke_sec: None,
             ewma_interval_sec: 0.18,
-            rng_state: seed.wrapping_add(0x6A09_E667_F3BC_C909),
+            rng_state: if seeded == 0 {
+                0xD1B5_4A32_D192_ED03
+            } else {
+                seeded
+            },
         }
     }
 
@@ -198,11 +203,11 @@ impl VelocityClassifier {
         let delta = timestamp_sec - prev;
         self.last_keystroke_sec = Some(timestamp_sec);
 
-        if delta > 0.01 && delta <= 1.0 {
-            self.ewma_interval_sec = (0.70 * self.ewma_interval_sec) + (0.30 * delta);
-        } else if delta > 1.0 || delta < 0.0 {
-            // Returning after an idle pause (or clock jump) resets gently.
+        if !delta.is_finite() || delta > 1.0 || delta < 0.0 {
+            // Returning after an idle pause (or clock jump / NaN) resets gently.
             self.ewma_interval_sec = 0.20;
+        } else if delta > 0.01 {
+            self.ewma_interval_sec = (0.70 * self.ewma_interval_sec) + (0.30 * delta);
         }
         self.ewma_interval_sec
     }
@@ -239,7 +244,7 @@ pub fn compute_gain(
     };
     let base = master_volume.clamp(0.0, 1.0) as f32;
     let vel_scale = if volume_multiplier.is_finite() {
-        (volume_multiplier.clamp(0.0, 1.05) as f32) / 1.05
+        (volume_multiplier.clamp(0.0, 1.08) as f32) / 1.05
     } else {
         0.0
     };
@@ -320,6 +325,17 @@ mod tests {
         assert_eq!(compute_gain(0.8, VelocityTier::Medium, 0.8, 0.0, true), 0.0);
         assert!(compute_gain(0.05, VelocityTier::Soft, 0.42, 1.0, false) < 0.05);
         assert!(compute_gain(1.0, VelocityTier::Slam, 1.05, 1.0, false) > 0.99);
+    }
+
+    #[test]
+    fn nan_timestamp_resets_ewma_instead_of_freezing() {
+        let mut clf = VelocityClassifier::new(7);
+        let _ = clf.classify_with_jitter(1.0, KeyGroup::Alpha, VelocityMode::Cadence, 1.0, 0.0);
+        let _ = clf.classify_with_jitter(1.06, KeyGroup::Alpha, VelocityMode::Cadence, 1.0, 0.0);
+        assert!(clf.ewma_interval() < 0.18);
+        let _ =
+            clf.classify_with_jitter(f64::NAN, KeyGroup::Alpha, VelocityMode::Cadence, 1.0, 0.0);
+        assert!((clf.ewma_interval() - 0.20).abs() < 1e-6);
     }
 
     #[test]

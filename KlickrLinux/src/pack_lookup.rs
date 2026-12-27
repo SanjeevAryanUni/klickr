@@ -28,13 +28,16 @@ pub fn built_in_pack_candidates(
         );
     }
 
-    candidates.push(PathBuf::from("/usr/share/klickr/SoundPacks"));
-
     if let Some(xdg_dir) = resolve_xdg_data_dir(xdg_data_home, home) {
         candidates.push(xdg_dir.join("klickr").join("SoundPacks"));
     }
-    if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
-        let local_share_packs = PathBuf::from(home_dir)
+    if let Some(home_dir) = home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let local_share_packs = home_dir
             .join(".local")
             .join("share")
             .join("klickr")
@@ -43,6 +46,8 @@ pub fn built_in_pack_candidates(
             candidates.push(local_share_packs);
         }
     }
+
+    candidates.push(PathBuf::from("/usr/share/klickr/SoundPacks"));
 
     // Development repo layouts (running from `KlickrLinux/`, repo root, or `target/{debug,release}`).
     if let Some(dir) = exe_dir {
@@ -96,27 +101,44 @@ fn resolve_xdg_data_dir(xdg_data_home: Option<&str>, home: Option<&str>) -> Opti
             }
         }
     }
-    home.map(|h| PathBuf::from(h).join(".local").join("share"))
+    home.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(".local").join("share"))
 }
 
-/// Returns the first existing built-in `SoundPacks` directory on disk.
-pub fn find_built_in_packs_dir() -> Option<PathBuf> {
+/// Finds the first existing non-empty built-in `SoundPacks` directory and returns
+/// its loaded packs in a single scan (falling back to the first existing directory).
+fn find_built_in_packs() -> Option<(PathBuf, Vec<SoundPack>)> {
     let exe_path = std::env::current_exe().ok();
     let exe_dir = exe_path.as_deref().and_then(|p| p.parent());
     let xdg_data_home = std::env::var("XDG_DATA_HOME").ok();
     let home = std::env::var("HOME").ok();
 
-    built_in_pack_candidates(exe_dir, xdg_data_home.as_deref(), home.as_deref())
-        .into_iter()
-        .find(|p| p.is_dir())
+    let mut first_existing: Option<PathBuf> = None;
+    for dir in built_in_pack_candidates(exe_dir, xdg_data_home.as_deref(), home.as_deref()) {
+        if !dir.is_dir() {
+            continue;
+        }
+        let packs = load_packs_from_dir(&dir, false);
+        if !packs.is_empty() {
+            return Some((dir, packs));
+        }
+        if first_existing.is_none() {
+            first_existing = Some(dir);
+        }
+    }
+    first_existing.map(|dir| (dir, Vec::new()))
 }
 
-/// Loads built-in packs and merges validated custom packs from `~/.config/klickr/SoundPacks`.
+/// Loads built-in packs once and merges validated custom packs from `~/.config/klickr/SoundPacks`.
 /// Built-in IDs take precedence over duplicate custom pack IDs (case-insensitive).
-pub fn load_all_packs() -> Vec<SoundPack> {
-    let mut packs = find_built_in_packs_dir()
-        .map(|dir| load_packs_from_dir(&dir, false))
-        .unwrap_or_default();
+pub fn load_all_packs_with_dir() -> (Option<PathBuf>, Vec<SoundPack>) {
+    let (built_in_dir, mut packs) = match find_built_in_packs() {
+        Some((dir, loaded)) => (Some(dir), loaded),
+        None => (None, Vec::new()),
+    };
 
     let mut seen_ids: HashSet<String> = packs.iter().map(|p| p.id.to_ascii_lowercase()).collect();
 
@@ -136,7 +158,12 @@ pub fn load_all_packs() -> Vec<SoundPack> {
             .cmp(&b.name.to_ascii_lowercase())
             .then_with(|| a.id.cmp(&b.id))
     });
-    packs
+    (built_in_dir, packs)
+}
+
+/// Loads built-in packs and merges validated custom packs from `~/.config/klickr/SoundPacks`.
+pub fn load_all_packs() -> Vec<SoundPack> {
+    load_all_packs_with_dir().1
 }
 
 #[cfg(test)]
@@ -154,12 +181,12 @@ mod tests {
             list[1],
             PathBuf::from("/opt/klickr/bin/../share/klickr/SoundPacks")
         );
-        assert_eq!(list[2], PathBuf::from("/usr/share/klickr/SoundPacks"));
-        assert_eq!(list[3], PathBuf::from("/custom/data/klickr/SoundPacks"));
+        assert_eq!(list[2], PathBuf::from("/custom/data/klickr/SoundPacks"));
         assert_eq!(
-            list[4],
+            list[3],
             PathBuf::from("/home/tester/.local/share/klickr/SoundPacks")
         );
+        assert_eq!(list[4], PathBuf::from("/usr/share/klickr/SoundPacks"));
         assert!(list[5].ends_with("Klickr/Sources/KlickrCore/Resources/SoundPacks"));
     }
 
@@ -181,19 +208,19 @@ mod tests {
     fn empty_or_relative_xdg_data_home_falls_back_to_local_share() {
         let list_empty = built_in_pack_candidates(None, Some("   "), Some("/home/tester"));
         assert_eq!(
-            list_empty[1],
+            list_empty[0],
             PathBuf::from("/home/tester/.local/share/klickr/SoundPacks")
         );
 
         let list_rel = built_in_pack_candidates(None, Some("relative/data"), Some("/home/tester"));
         assert_eq!(
-            list_rel[1],
+            list_rel[0],
             PathBuf::from("/home/tester/.local/share/klickr/SoundPacks")
         );
 
         let list_none = built_in_pack_candidates(None, None, Some("/home/tester"));
         assert_eq!(
-            list_none[1],
+            list_none[0],
             PathBuf::from("/home/tester/.local/share/klickr/SoundPacks")
         );
     }

@@ -342,6 +342,10 @@ impl KeyStateTracker {
         self.pressed_keys.clear();
     }
 
+    pub fn has_pressed_keys(&self) -> bool {
+        !self.pressed_keys.is_empty()
+    }
+
     pub fn is_pressed(&self, vk_code: u16) -> bool {
         self.pressed_keys.contains(&vk_code)
     }

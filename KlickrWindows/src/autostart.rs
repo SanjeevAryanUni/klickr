@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -22,12 +23,14 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Checks `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` AND
-/// `Explorer\StartupApproved\Run` so entries disabled in Task Manager report `false`.
+/// Checks `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (confirming it points
+/// to the current executable) AND `Explorer\StartupApproved\Run` so entries disabled
+/// in Task Manager or moved away report `false`.
 pub fn is_enabled() -> bool {
     let subkey = to_wide_null(RUN_SUBKEY);
     let value_name = to_wide_null(VALUE_NAME);
-    let mut size: u32 = 0;
+    let mut buf = vec![0u16; 1024];
+    let mut size: u32 = (buf.len() * std::mem::size_of::<u16>()) as u32;
 
     let status = unsafe {
         RegGetValueW(
@@ -36,12 +39,23 @@ pub fn is_enabled() -> bool {
             value_name.as_ptr(),
             RRF_RT_REG_SZ,
             ptr::null_mut(),
-            ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
             &mut size,
         )
     };
     if status != ERROR_SUCCESS || size < 4 {
         return false;
+    }
+
+    let unit_len = (size as usize / std::mem::size_of::<u16>()).min(buf.len());
+    let stored_raw = String::from_utf16_lossy(&buf[..unit_len]);
+    let stored_trimmed = stored_raw.trim_end_matches('\0').trim().trim_matches('"');
+    if let Ok(exe_path) = std::env::current_exe() {
+        let exe_norm = normalize_win_path(&exe_path.to_string_lossy());
+        let stored_norm = normalize_win_path(stored_trimmed);
+        if exe_norm != stored_norm {
+            return false;
+        }
     }
 
     let approved_subkey = to_wide_null(STARTUP_APPROVED_SUBKEY);
@@ -135,7 +149,34 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     }
     run_result?;
 
-    sync_startup_approved(enabled, &value_name)
+    let approved_res = sync_startup_approved(enabled, &value_name);
+    if enabled && approved_res.is_err() {
+        // Roll back Run entry so the two keys stay consistent on failure.
+        let mut rollback_key: HKEY = ptr::null_mut();
+        let open_rb = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut rollback_key,
+            )
+        };
+        if open_rb == ERROR_SUCCESS && !rollback_key.is_null() {
+            unsafe {
+                RegDeleteValueW(rollback_key, value_name.as_ptr());
+                RegCloseKey(rollback_key);
+            }
+        }
+    }
+    approved_res
+}
+
+fn normalize_win_path(raw: &str) -> String {
+    Path::new(raw.trim().trim_matches('"'))
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
 }
 
 fn sync_startup_approved(enabled: bool, value_name: &[u16]) -> Result<(), String> {
@@ -192,10 +233,10 @@ fn sync_startup_approved(enabled: bool, value_name: &[u16]) -> Result<(), String
                 &mut approved_key,
             )
         };
-        if status == ERROR_FILE_NOT_FOUND || approved_key.is_null() {
+        if status == ERROR_FILE_NOT_FOUND {
             return Ok(());
         }
-        if status != ERROR_SUCCESS {
+        if status != ERROR_SUCCESS || approved_key.is_null() {
             return Err(format!(
                 "Failed to open StartupApproved registry key (Win32 error {})",
                 status

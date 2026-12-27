@@ -202,6 +202,7 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
     private var lastDispatchedDeltaG: Double = 0.0
 
     private let lifecycleLock = NSLock()
+    private let driverStateLock = NSLock()
     private var sensorThread: Thread?
     private var sensorRunLoop: CFRunLoop?
     private var hidDevice: IOHIDDevice?
@@ -237,6 +238,10 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
     public func handleSystemWake() {
         let snapshot = AppSettings.shared.snapshot()
         guard snapshot.isEnabled && snapshot.velocityMode == .accelerometer else { return }
+        lifecycleLock.lock()
+        let paused = isPausedByMonitor
+        lifecycleLock.unlock()
+        guard !paused else { return }
         stopWithStatus(.initializing)
         start()
     }
@@ -545,12 +550,14 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
             }
 
             if accelDriver != 0 {
+                driverStateLock.lock()
                 lifecycleLock.lock()
                 let shouldWake = isRunning && sensorGeneration == generation
+                lifecycleLock.unlock()
                 if shouldWake {
                     Self.setSPUDriverState(accelDriver, enabled: true, reportIntervalUs: Self.targetReportIntervalUs)
                 }
-                lifecycleLock.unlock()
+                driverStateLock.unlock()
                 if !shouldWake { return }
             }
 
@@ -576,14 +583,19 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
                 return
             }
 
+            driverStateLock.lock()
             lifecycleLock.lock()
             let stillCurrent = isRunning && sensorGeneration == generation
+            let shouldSleepAfterStop = !stillCurrent && !isRunning && accelDriver != 0
             if stillCurrent {
                 hidDevice = device
-            } else if accelDriver != 0 && sensorGeneration == generation {
-                Self.setSPUDriverState(accelDriver, enabled: false, reportIntervalUs: 0)
             }
             lifecycleLock.unlock()
+
+            if shouldSleepAfterStop {
+                Self.setSPUDriverState(accelDriver, enabled: false, reportIntervalUs: 0)
+            }
+            driverStateLock.unlock()
 
             guard stillCurrent else {
                 IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -619,18 +631,19 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
 
             // Always close this thread's device; sleep driver only if no newer session superseded us.
             IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
+            driverStateLock.lock()
             lifecycleLock.lock()
+            let shouldSleep = (sensorGeneration == generation || !isRunning) && accelDriver != 0
             if sensorGeneration == generation {
-                if accelDriver != 0 {
-                    Self.setSPUDriverState(accelDriver, enabled: false, reportIntervalUs: 0)
-                }
                 hidDevice = nil
                 sensorRunLoop = nil
                 sensorThread = nil
-            } else if !isRunning && accelDriver != 0 {
-                Self.setSPUDriverState(accelDriver, enabled: false, reportIntervalUs: 0)
             }
             lifecycleLock.unlock()
+            if shouldSleep {
+                Self.setSPUDriverState(accelDriver, enabled: false, reportIntervalUs: 0)
+            }
+            driverStateLock.unlock()
         }
     }
 
@@ -638,11 +651,14 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
 
     private func sleepSPUDriverIfCurrent(_ accelDriver: io_service_t, generation: UInt64) {
         guard accelDriver != 0 else { return }
+        driverStateLock.lock()
         lifecycleLock.lock()
-        if sensorGeneration == generation || !isRunning {
+        let shouldSleep = sensorGeneration == generation || !isRunning
+        lifecycleLock.unlock()
+        if shouldSleep {
             Self.setSPUDriverState(accelDriver, enabled: false, reportIntervalUs: 0)
         }
-        lifecycleLock.unlock()
+        driverStateLock.unlock()
     }
 
     private func finishFailedStart(generation: UInt64, status: SensorStatus) {
@@ -903,6 +919,7 @@ public final class AccelerometerReader: ObservableObject, @unchecked Sendable {
         case .none:
             break
         case .markUnavailable:
+            cancelWatchdog(generation: generation)
             setStatusIfChanged(.unavailable(reason: "No accelerometer samples detected"))
             publishDeltaG(0.0)
         case .restartAfterStall(let attempt, let backoffSeconds):

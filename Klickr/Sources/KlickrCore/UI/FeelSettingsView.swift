@@ -96,10 +96,19 @@ public struct FeelSettingsView: View {
         }
     }
 
+    private func effectiveThresholdsG() -> (soft: Double, medium: Double, hard: Double) {
+        let sens = settings.sensitivity.isFinite ? min(2.0, max(0.4, settings.sensitivity)) : 1.0
+        let rawSoft = max(0.002, settings.softThresholdG.isFinite ? settings.softThresholdG : AppSettings.defaultSoftThresholdG)
+        let rawMed = max(rawSoft + 0.002, settings.mediumThresholdG.isFinite ? settings.mediumThresholdG : AppSettings.defaultMediumThresholdG)
+        let rawHard = max(rawMed + 0.002, settings.hardThresholdG.isFinite ? settings.hardThresholdG : AppSettings.defaultHardThresholdG)
+        return (rawSoft / sens, rawMed / sens, rawHard / sens)
+    }
+
     private var liveForceMeter: some View {
-        let safeHard = settings.hardThresholdG.isFinite ? settings.hardThresholdG : AppSettings.defaultHardThresholdG
-        let safeMed = settings.mediumThresholdG.isFinite ? settings.mediumThresholdG : AppSettings.defaultMediumThresholdG
-        let safeSoft = settings.softThresholdG.isFinite ? settings.softThresholdG : AppSettings.defaultSoftThresholdG
+        let thresholds = effectiveThresholdsG()
+        let safeSoft = thresholds.soft
+        let safeMed = thresholds.medium
+        let safeHard = thresholds.hard
         let safeDelta = accelerometer.latestDeltaG.isFinite ? max(0.0, accelerometer.latestDeltaG) : 0.0
         let maxG = max(0.10, safeHard * 1.65)
         let fraction = maxG > 0 ? min(1.0, max(0.0, safeDelta / maxG)) : 0.0
@@ -144,17 +153,17 @@ public struct FeelSettingsView: View {
                     Text("S")
                         .foregroundStyle(.blue)
                         .position(x: labelXs.soft, y: 6.5)
-                        .help("Soft threshold: \(formatG(settings.softThresholdG))")
+                        .help("Soft threshold: \(formatG(safeSoft))")
 
                     Text("M")
                         .foregroundStyle(Color.klickrSuccessText)
                         .position(x: labelXs.medium, y: 6.5)
-                        .help("Medium threshold: \(formatG(settings.mediumThresholdG))")
+                        .help("Medium threshold: \(formatG(safeMed))")
 
                     Text("H")
                         .foregroundStyle(Color.klickrWarningText)
                         .position(x: labelXs.hard, y: 6.5)
-                        .help("Hard threshold: \(formatG(settings.hardThresholdG))")
+                        .help("Hard threshold: \(formatG(safeHard))")
 
                     Text(formatG(maxG))
                         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -246,10 +255,11 @@ public struct FeelSettingsView: View {
     }
 
     private var liveMeterColor: Color {
-        let g = accelerometer.latestDeltaG
-        if g >= settings.hardThresholdG { return .red }
-        if g >= settings.mediumThresholdG { return .orange }
-        if g >= settings.softThresholdG { return .green }
+        let g = accelerometer.latestDeltaG.isFinite ? max(0.0, accelerometer.latestDeltaG) : 0.0
+        let thresholds = effectiveThresholdsG()
+        if g >= thresholds.hard { return .red }
+        if g >= thresholds.medium { return .orange }
+        if g >= thresholds.soft { return .green }
         return .blue
     }
 

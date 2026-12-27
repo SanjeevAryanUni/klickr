@@ -20,15 +20,15 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, FindWindowW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, IsWindow, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
     TranslateMessage, GWLP_USERDATA, HICON, HMENU, HWND_BROADCAST, ICONINFO, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMESUSPEND, SM_CXSMICON, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use klickr::pack::SoundPack;
@@ -49,6 +49,7 @@ const BRAND_ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 const CMD_OPEN_POPOVER: usize = 1000;
 const CMD_TOGGLE_MUTE: usize = 1001;
 const CMD_TEST_SOUND: usize = 1010;
+const CMD_STOP_DEMO: usize = 1012;
 const CMD_QUIT: usize = 1013;
 const CMD_PACK_BASE: usize = 2000;
 
@@ -64,9 +65,10 @@ impl TrayHandle {
         self.stopping_from_main.store(true, Ordering::Release);
         let hwnd = self.state.tray_hwnd();
         if hwnd != 0 {
-            // SAFETY: Verify `hwnd` is still a valid Win32 window before posting `WM_CLOSE`.
+            // SAFETY: Verify `hwnd` is still a valid Win32 window before ending menus and posting `WM_CLOSE`.
             unsafe {
                 if IsWindow(hwnd as HWND) != 0 {
+                    EndMenu();
                     PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
                 }
             }
@@ -138,7 +140,13 @@ struct TrayContext {
     high_contrast: Cell<bool>,
     menu_packs: RefCell<Vec<SoundPack>>,
     show_popover_msg: u32,
+    taskbar_created_msg: u32,
     was_visible_on_lbuttondown: Cell<bool>,
+    suppress_next_lbuttonup: Cell<bool>,
+}
+
+fn escape_menu_ampersands(s: &str) -> String {
+    s.replace('&', "&&")
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -150,8 +158,16 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 fn copy_tip(dest: &mut [u16; 128], text: &str) {
     dest.fill(0);
-    let wide: Vec<u16> = OsStr::new(text).encode_wide().take(127).collect();
-    dest[..wide.len()].copy_from_slice(&wide);
+    let mut len = 0usize;
+    for ch in text.chars() {
+        let mut buf = [0u16; 2];
+        let units = ch.encode_utf16(&mut buf);
+        if len + units.len() > 127 {
+            break;
+        }
+        dest[len..len + units.len()].copy_from_slice(units);
+        len += units.len();
+    }
 }
 
 /// Signals an already-running Klickr instance to reveal its popover cleanly.
@@ -165,6 +181,7 @@ pub fn signal_existing_instance() {
         }
         let existing = FindWindowW(class_name.as_ptr(), ptr::null());
         if !existing.is_null() {
+            win_window::allow_foreground_for_hwnd(existing as isize);
             PostMessageW(existing, msg, 0, 0);
         } else {
             PostMessageW(HWND_BROADCAST, msg, 0, 0);
@@ -230,6 +247,8 @@ fn run_tray_loop(
         }
 
         let show_popover_msg = RegisterWindowMessageW(show_msg_name.as_ptr());
+        let taskbar_created_name = to_wide_null("TaskbarCreated");
+        let taskbar_created_msg = RegisterWindowMessageW(taskbar_created_name.as_ptr());
         let dpi = {
             let d = GetDpiForWindow(hwnd);
             if d == 0 {
@@ -253,7 +272,9 @@ fn run_tray_loop(
             high_contrast: Cell::new(high_contrast),
             menu_packs: RefCell::new(initial_packs),
             show_popover_msg,
+            taskbar_created_msg,
             was_visible_on_lbuttondown: Cell::new(false),
+            suppress_next_lbuttonup: Cell::new(false),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as isize);
         state.set_tray_hwnd(hwnd as usize);
@@ -305,23 +326,39 @@ unsafe extern "system" fn wnd_proc(
         reveal_popover_from_tray(ctx);
         return 0;
     }
+    if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
+        add_tray_icon(ctx);
+        return 0;
+    }
 
     match msg {
         WM_TRAYICON => {
             let event = (lparam as u32) & 0xFFFF;
             match event {
                 WM_LBUTTONDOWN => {
+                    ctx.suppress_next_lbuttonup.set(false);
                     let pop_hwnd = ctx.state.popover_hwnd();
                     ctx.was_visible_on_lbuttondown
                         .set(win_window::is_window_visible(pop_hwnd));
                 }
                 WM_LBUTTONUP => {
-                    handle_left_click_toggle(ctx);
+                    if ctx.suppress_next_lbuttonup.replace(false) {
+                        ctx.was_visible_on_lbuttondown.set(false);
+                    } else {
+                        handle_left_click_toggle(ctx);
+                    }
                 }
-                WM_MBUTTONUP | WM_LBUTTONDBLCLK => {
+                WM_LBUTTONDBLCLK => {
+                    ctx.was_visible_on_lbuttondown.set(false);
+                    ctx.suppress_next_lbuttonup.set(true);
+                    toggle_mute(ctx);
+                }
+                WM_MBUTTONUP => {
                     toggle_mute(ctx);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    ctx.was_visible_on_lbuttondown.set(false);
+                    ctx.suppress_next_lbuttonup.set(false);
                     show_context_menu(ctx);
                 }
                 _ => {}
@@ -345,8 +382,13 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_POWERBROADCAST => {
-            if wparam == PBT_APMRESUMESUSPEND as usize {
+            if wparam == PBT_APMSUSPEND as usize {
                 hook::reset_tracker();
+            } else if wparam == PBT_APMRESUMESUSPEND as usize
+                || wparam == PBT_APMRESUMEAUTOMATIC as usize
+            {
+                hook::reset_tracker();
+                ctx.state.trigger_audio_rebuild();
             }
             0
         }
@@ -363,8 +405,18 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETTINGCHANGE => {
             let hc = win_window::detect_high_contrast();
-            if hc != ctx.high_contrast.get() {
+            let dpi = {
+                let d = GetDpiForWindow(hwnd);
+                if d == 0 {
+                    96
+                } else {
+                    d
+                }
+            };
+            let next_size = small_icon_size_for_dpi(dpi);
+            if hc != ctx.high_contrast.get() || next_size != ctx.icon_size.get() {
                 ctx.high_contrast.set(hc);
+                ctx.icon_size.set(next_size);
                 rebuild_tray_icons(ctx);
                 modify_tray_icon(ctx);
             }
@@ -379,9 +431,11 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             ctx.state.set_tray_hwnd(0);
             if !ctx.stopping_from_main.load(Ordering::Acquire) {
+                ctx.state.stop_demo();
                 ctx.state.send_ui_command(UiCommand::Quit);
                 let pop_hwnd = ctx.state.popover_hwnd();
                 if pop_hwnd != 0 {
+                    win_window::wake_for_quit(pop_hwnd);
                     // SAFETY: `pop_hwnd` is the active `eframe` popover window handle.
                     PostMessageW(pop_hwnd as HWND, WM_CLOSE, 0, 0);
                 }
@@ -407,7 +461,7 @@ fn handle_left_click_toggle(ctx: &TrayContext) {
     let pop_hwnd = ctx.state.popover_hwnd();
     let was_visible_on_down = ctx.was_visible_on_lbuttondown.replace(false);
     let is_visible_now = win_window::is_window_visible(pop_hwnd);
-    let just_hid_from_focus = win_window::ms_since_last_hide() < 220;
+    let just_hid_from_focus = win_window::ms_since_last_focus_hide() < 220;
 
     if was_visible_on_down || is_visible_now || just_hid_from_focus {
         ctx.state.send_ui_command(UiCommand::HidePopover);
@@ -417,10 +471,8 @@ fn handle_left_click_toggle(ctx: &TrayContext) {
 }
 
 fn reveal_popover_from_tray(ctx: &TrayContext) {
-    let pop_hwnd = ctx.state.popover_hwnd();
-    if pop_hwnd != 0 && !win_window::is_window_visible(pop_hwnd) {
-        win_window::prepare_show_async(pop_hwnd, ctx.hwnd as usize, 368.0, 616.0);
-    }
+    // Perform all Win32 style/cloak/position updates on the UI thread to avoid
+    // cross-thread synchronous `SetWindowPos` deadlocks with `rfd`/WGL loops.
     ctx.state.send_ui_command(UiCommand::ShowPopover);
 }
 
@@ -539,6 +591,9 @@ unsafe fn append_separator(menu: HMENU) {
 }
 
 unsafe fn show_context_menu(ctx: &TrayContext) {
+    if ctx.state.is_in_modal_dialog() {
+        return;
+    }
     let cfg = ctx.state.config_snapshot();
     let status = ctx.state.current_status();
     let detail = ctx.state.status_detail();
@@ -560,7 +615,12 @@ unsafe fn show_context_menu(ctx: &TrayContext) {
         }
         _ => format!("Klickr — {}", status.label()),
     };
-    append_text_item(menu, CMD_OPEN_POPOVER, &header, false);
+    append_text_item(
+        menu,
+        CMD_OPEN_POPOVER,
+        &escape_menu_ampersands(&header),
+        false,
+    );
     append_text_item(menu, CMD_OPEN_POPOVER, "&Open Klickr…", false);
     let mute_label = if cfg.is_enabled {
         "&Mute\tCtrl+Shift+M"
@@ -586,7 +646,7 @@ unsafe fn show_context_menu(ctx: &TrayContext) {
                     append_text_item(
                         pack_menu,
                         CMD_PACK_BASE + idx,
-                        &label,
+                        &escape_menu_ampersands(&label),
                         pack.id == cfg.selected_pack_id,
                     );
                 }
@@ -596,6 +656,9 @@ unsafe fn show_context_menu(ctx: &TrayContext) {
     }
 
     append_text_item(menu, CMD_TEST_SOUND, "&Test Sound", false);
+    if ctx.state.demo_snapshot().map(|s| s.active).unwrap_or(false) {
+        append_text_item(menu, CMD_STOP_DEMO, "S&top Demo", false);
+    }
     append_separator(menu);
     append_text_item(menu, CMD_QUIT, "&Quit", false);
 
@@ -634,10 +697,13 @@ fn handle_command(ctx: &TrayContext, cmd: usize) {
         CMD_OPEN_POPOVER => reveal_popover_from_tray(ctx),
         CMD_TOGGLE_MUTE => toggle_mute(ctx),
         CMD_TEST_SOUND => ctx.state.trigger_test_sound(),
+        CMD_STOP_DEMO => ctx.state.stop_demo(),
         CMD_QUIT => {
+            ctx.state.stop_demo();
             ctx.state.send_ui_command(UiCommand::Quit);
             let pop_hwnd = ctx.state.popover_hwnd();
             if pop_hwnd != 0 {
+                win_window::wake_for_quit(pop_hwnd);
                 unsafe {
                     PostMessageW(pop_hwnd as HWND, WM_CLOSE, 0, 0);
                 }

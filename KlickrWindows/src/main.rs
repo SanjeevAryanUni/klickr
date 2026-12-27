@@ -68,7 +68,10 @@ fn main() {
     }
 
     let cfg_path = config_file_path();
-    let initial_cfg = AppConfig::load_from_path(&cfg_path);
+    let (initial_cfg, load_err) = match AppConfig::load_from_path_checked(&cfg_path) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => (AppConfig::default(), Some(err)),
+    };
     let packs = load_all_packs();
 
     // Fall back to the first available pack if the configured pack was removed.
@@ -79,13 +82,27 @@ fn main() {
         .cloned();
 
     let state = Arc::new(AppState::new(initial_cfg, packs, cfg_path));
+    if let Some(err) = load_err {
+        state.set_save_error(Some(err));
+    }
     if let Some(pack) = selected_pack {
         if let Some(loaded) = LoadedPack::from_pack(&pack) {
             state.mixer.set_pack(Arc::new(loaded));
+            state.set_pack_error(None);
+        } else {
+            state.set_pack_error(Some(format!(
+                "Failed to load sound pack \"{}\" — verify WAV files inside SoundPacks",
+                pack.name
+            )));
         }
+    } else {
+        state.set_pack_error(Some(
+            "No sound packs found — place the SoundPacks folder next to klickr.exe".to_string(),
+        ));
     }
 
     let mut audio_out = audio::AudioOutput::start(Arc::clone(&state));
+    state.set_audio_rebuild_signal(audio_out.rebuild_handle());
     let mic_state = Arc::clone(&state);
     let mut mic_mon = mic_monitor::MicMonitor::start(
         Arc::clone(&state),
@@ -110,8 +127,6 @@ fn main() {
             .with_inner_size([ui::POPOVER_WIDTH, ui::POPOVER_HEIGHT])
             .with_decorations(false)
             .with_resizable(false)
-            .with_always_on_top()
-            .with_taskbar(false)
             .with_visible(false)
             .with_title("Klickr")
             .with_icon(Arc::new(icon_data)),

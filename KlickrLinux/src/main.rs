@@ -10,7 +10,9 @@ mod mic_parse;
 mod pack_lookup;
 mod service;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -54,8 +56,10 @@ impl AppStatus {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn read_config_mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+fn read_config_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((mtime, meta.len()))
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -65,7 +69,10 @@ fn merge_enabled_with_disk_config(
     target_enabled: bool,
 ) -> AppConfig {
     let mut cfg = if path.is_file() {
-        AppConfig::load_from_path(path)
+        match AppConfig::load_from_path_strict(path) {
+            Ok(loaded) => loaded,
+            Err(_) => fallback.clone(),
+        }
     } else {
         fallback.clone()
     };
@@ -80,7 +87,8 @@ pub struct AppState {
     /// keystroke instead of the whole config (String + Vec).
     config: RwLock<Arc<AppConfig>>,
     config_path: PathBuf,
-    config_mtime: Mutex<Option<SystemTime>>,
+    config_stamp: Mutex<Option<(SystemTime, u64)>>,
+    config_update_lock: Mutex<()>,
     status: AtomicU8,
     mic_active: Arc<AtomicBool>,
     start_instant: Instant,
@@ -90,7 +98,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(initial_config: AppConfig) -> Self {
         let config_path = config_file_path();
-        let initial_mtime = read_config_mtime(&config_path);
+        let initial_stamp = read_config_stamp(&config_path);
         let clean = initial_config.sanitized();
         let mixer = Arc::new(Mixer::new());
         mixer.set_tone_balance(clean.tone_balance);
@@ -104,7 +112,8 @@ impl AppState {
             mixer,
             config: RwLock::new(Arc::new(clean)),
             config_path,
-            config_mtime: Mutex::new(initial_mtime),
+            config_stamp: Mutex::new(initial_stamp),
+            config_update_lock: Mutex::new(()),
             status: AtomicU8::new(initial_status as u8),
             mic_active: Arc::new(AtomicBool::new(false)),
             start_instant: Instant::now(),
@@ -149,7 +158,7 @@ impl AppState {
         }
     }
 
-    pub fn update_config(&self, next: AppConfig) {
+    fn update_config_locked(&self, next: AppConfig) {
         let clean = next.sanitized();
         let prev_pack_id = self.config_snapshot().selected_pack_id;
         self.mixer.set_tone_balance(clean.tone_balance);
@@ -163,36 +172,52 @@ impl AppState {
         if let Err(err) = clean.save_to_path(&self.config_path) {
             eprintln!("[klickr] Warning: failed to save config: {err}");
         }
-        if let Ok(mut mtime_guard) = self.config_mtime.lock() {
-            *mtime_guard = read_config_mtime(&self.config_path);
+        if let Ok(mut stamp_guard) = self.config_stamp.lock() {
+            *stamp_guard = read_config_stamp(&self.config_path);
         }
     }
 
     /// Re-reads `config.json` from disk before applying a hotkey mute toggle so
     /// concurrent CLI edits (`--pack`, `--volume`, etc.) are never clobbered.
     pub fn toggle_enabled_from_disk(&self, target_enabled: bool) -> AppConfig {
+        let _guard = self
+            .config_update_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let current = self.config_snapshot();
         let merged = merge_enabled_with_disk_config(&self.config_path, &current, target_enabled);
-        self.update_config(merged.clone());
+        self.update_config_locked(merged.clone());
         merged
     }
 
-    /// Reloads `config.json` when its mtime changes on disk (e.g. after CLI updates).
+    /// Reloads `config.json` when its mtime or size changes on disk (e.g. after CLI updates).
     pub fn reload_config_if_changed(&self) -> bool {
-        let Some(disk_mtime) = read_config_mtime(&self.config_path) else {
+        let _guard = self
+            .config_update_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(disk_stamp) = read_config_stamp(&self.config_path) else {
             return false;
         };
         let changed = self
-            .config_mtime
+            .config_stamp
             .lock()
-            .map(|g| *g != Some(disk_mtime))
+            .map(|g| *g != Some(disk_stamp))
             .unwrap_or(false);
         if !changed {
             return false;
         }
 
+        let next = match AppConfig::load_from_path_strict(&self.config_path) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!(
+                    "[klickr] Warning: skipping config reload due to read/parse error: {err}"
+                );
+                return false;
+            }
+        };
         let prev = self.config_snapshot();
-        let next = AppConfig::load_from_path(&self.config_path);
         self.mixer.set_tone_balance(next.tone_balance);
         self.mixer.set_reverb_mix(next.reverb_mix);
         self.apply_loaded_pack_if_changed(&prev.selected_pack_id, &next.selected_pack_id);
@@ -200,8 +225,8 @@ impl AppState {
         if let Ok(mut guard) = self.config.write() {
             *guard = Arc::new(next.clone());
         }
-        if let Ok(mut mtime_guard) = self.config_mtime.lock() {
-            *mtime_guard = Some(disk_mtime);
+        if let Ok(mut stamp_guard) = self.config_stamp.lock() {
+            *stamp_guard = Some(disk_stamp);
         }
 
         if !next.is_enabled {
@@ -741,11 +766,11 @@ fn run_doctor(cfg: &AppConfig) {
     );
     println!("Systemd unit: {}", service::unit_status());
 
-    match pack_lookup::find_built_in_packs_dir() {
+    let (built_in_dir, packs) = pack_lookup::load_all_packs_with_dir();
+    match built_in_dir {
         Some(dir) => println!("Built-in packs dir: {} (ok)", dir.display()),
         None => println!("Built-in packs dir: NOT FOUND"),
     }
-    let packs = pack_lookup::load_all_packs();
     let custom_count = packs.iter().filter(|p| p.is_custom).count();
     let selected_found = packs.iter().any(|p| p.id == cfg.selected_pack_id);
     println!(
@@ -803,11 +828,11 @@ fn run_doctor(cfg: &AppConfig) {
         }
     );
     println!("Systemd unit: {}", service::unit_status());
-    match pack_lookup::find_built_in_packs_dir() {
+    let (built_in_dir, packs) = pack_lookup::load_all_packs_with_dir();
+    match built_in_dir {
         Some(dir) => println!("Built-in packs dir: {} (ok)", dir.display()),
         None => println!("Built-in packs dir: NOT FOUND"),
     }
-    let packs = pack_lookup::load_all_packs();
     println!(
         "Sound packs: {} total; selected '{}'",
         packs.len(),
@@ -880,7 +905,7 @@ fn run_daemon(initial_cfg: AppConfig) -> ExitCode {
     while running.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(100));
         tick = tick.wrapping_add(1);
-        if tick % 10 == 0 && state.reload_config_if_changed() {
+        if tick.is_multiple_of(10) && state.reload_config_if_changed() {
             let updated = state.config_snapshot();
             eprintln!(
                 "[klickr] Reloaded config (pack={}, volume={}%, tone={:.2})",
@@ -976,7 +1001,7 @@ mod tests {
         on_disk.reverb_mix = 0.15;
         on_disk.save_to_path(&cfg_path).expect("save disk config");
 
-        assert!(read_config_mtime(&cfg_path).is_some());
+        assert!(read_config_stamp(&cfg_path).is_some());
 
         let merged = merge_enabled_with_disk_config(&cfg_path, &in_memory, false);
         assert!(!merged.is_enabled);

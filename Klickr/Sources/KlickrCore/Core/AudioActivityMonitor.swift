@@ -263,7 +263,16 @@ public final class AudioActivityMonitor: ObservableObject, @unchecked Sendable {
             return false
         }
 
+        guard Int(dataSize) >= MemoryLayout<AudioBufferList>.size,
+              let headerBytes = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers) else {
+            return false
+        }
         let bufferList = rawBuffer.assumingMemoryBound(to: AudioBufferList.self)
+        let count = Int(bufferList.pointee.mNumberBuffers)
+        guard count >= 0,
+              count <= (Int(dataSize) - headerBytes) / MemoryLayout<AudioBuffer>.stride else {
+            return false
+        }
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
         for buffer in buffers where buffer.mNumberChannels > 0 {
             return true

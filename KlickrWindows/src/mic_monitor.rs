@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY,
@@ -90,8 +90,60 @@ fn monitor_loop(
 
     let mut prev_active = false;
     let mut prev_app: Option<String> = None;
+    let mut watch_key: HKEY = ptr::null_mut();
+    let mut need_rearm = true;
 
     while !stop_flag.load(Ordering::Acquire) {
+        // Arm registry notification BEFORE scanning so changes during the scan are never missed.
+        let armed = if !reg_event.is_null() {
+            if watch_key.is_null() {
+                let open_status = unsafe {
+                    RegOpenKeyExW(
+                        HKEY_CURRENT_USER,
+                        wide_root.as_ptr(),
+                        0,
+                        KEY_NOTIFY,
+                        &mut watch_key,
+                    )
+                };
+                if open_status != ERROR_SUCCESS {
+                    watch_key = ptr::null_mut();
+                } else {
+                    need_rearm = true;
+                }
+            }
+            if !watch_key.is_null() {
+                if need_rearm {
+                    let notify_status = unsafe {
+                        RegNotifyChangeKeyValue(
+                            watch_key,
+                            1,
+                            REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                            reg_event,
+                            1,
+                        )
+                    };
+                    if notify_status == ERROR_SUCCESS {
+                        need_rearm = false;
+                        true
+                    } else {
+                        unsafe {
+                            RegCloseKey(watch_key);
+                        }
+                        watch_key = ptr::null_mut();
+                        need_rearm = true;
+                        false
+                    }
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let active_app = active_microphone_app();
         let active = active_app.is_some();
         if active != prev_active || active_app != prev_app {
@@ -105,36 +157,6 @@ fn monitor_loop(
             break;
         }
 
-        // Watch the ConsentStore\microphone subtree for immediate notification, with a 2s fallback.
-        let mut watch_key: HKEY = ptr::null_mut();
-        let armed = if !reg_event.is_null() {
-            let open_status = unsafe {
-                RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
-                    wide_root.as_ptr(),
-                    0,
-                    KEY_NOTIFY,
-                    &mut watch_key,
-                )
-            };
-            if open_status == ERROR_SUCCESS && !watch_key.is_null() {
-                let notify_status = unsafe {
-                    RegNotifyChangeKeyValue(
-                        watch_key,
-                        1,
-                        REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
-                        reg_event,
-                        1,
-                    )
-                };
-                notify_status == ERROR_SUCCESS
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
         let stop_handle = stop_event_raw as HANDLE;
         if !stop_handle.is_null() {
             if armed {
@@ -142,34 +164,38 @@ fn monitor_loop(
                 let res =
                     unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, FALLBACK_POLL_MS) };
                 if res == WAIT_OBJECT_0 {
+                    break;
+                } else if res == WAIT_OBJECT_0 + 1 {
+                    need_rearm = true;
+                } else if res == WAIT_FAILED {
+                    // Never busy-spin if the wait handle becomes invalid.
                     if !watch_key.is_null() {
                         unsafe {
                             RegCloseKey(watch_key);
                         }
+                        watch_key = ptr::null_mut();
                     }
-                    break;
+                    need_rearm = true;
+                    thread::sleep(std::time::Duration::from_millis(FALLBACK_POLL_MS as u64));
                 }
             } else {
                 let handles = [stop_handle];
                 let res =
                     unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, FALLBACK_POLL_MS) };
                 if res == WAIT_OBJECT_0 {
-                    if !watch_key.is_null() {
-                        unsafe {
-                            RegCloseKey(watch_key);
-                        }
-                    }
                     break;
+                } else if res == WAIT_FAILED {
+                    thread::sleep(std::time::Duration::from_millis(FALLBACK_POLL_MS as u64));
                 }
             }
         } else {
             thread::sleep(std::time::Duration::from_millis(FALLBACK_POLL_MS as u64));
         }
+    }
 
-        if !watch_key.is_null() {
-            unsafe {
-                RegCloseKey(watch_key);
-            }
+    if !watch_key.is_null() {
+        unsafe {
+            RegCloseKey(watch_key);
         }
     }
 
@@ -306,7 +332,11 @@ fn decode_packaged_app(subkey: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let before_hash = trimmed.split('_').next().unwrap_or(trimmed).trim();
+    let before_hash = trimmed
+        .rsplit_once('_')
+        .map(|(head, _)| head)
+        .unwrap_or(trimmed)
+        .trim();
     if before_hash.is_empty() {
         None
     } else {
@@ -340,6 +370,10 @@ mod tests {
         assert_eq!(
             decode_packaged_app("Microsoft.WindowsCamera_8wekyb3d8bbwe").as_deref(),
             Some("Microsoft.WindowsCamera")
+        );
+        assert_eq!(
+            decode_packaged_app("My_Custom_App_8wekyb3d8bbwe").as_deref(),
+            Some("My_Custom_App")
         );
         assert_eq!(decode_packaged_app(""), None);
     }

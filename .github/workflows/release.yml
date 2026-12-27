@@ -30,18 +30,22 @@ jobs:
           LIN_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' KlickrLinux/Cargo.toml)"
           APP_SH_VER="$(sed -nE 's/^APP_VERSION="\$\{APP_VERSION:-([^}]+)\}"/\1/p' scripts/build_app.sh | head -n1)"
           RPM_SH_VER="$(sed -nE 's/^RAW_VERSION="\$\{VERSION:-([^}]+)\}"/\1/p' packaging/build_rpm.sh | head -n1)"
+          INSTALL_SH_VER="$(sed -nE 's/^EMBEDDED_VERSION="([^"]+)"/\1/p' install.sh | head -n1)"
+          INSTALL_PS1_VER="$(sed -nE "s/^\\\$EmbeddedVersion = '([^']+)'/\\1/p" install.ps1 | head -n1)"
           echo "KlickrWindows/Cargo.toml version: ${WIN_VER}"
           echo "KlickrLinux/Cargo.toml version:   ${LIN_VER}"
           echo "scripts/build_app.sh default:     ${APP_SH_VER}"
           echo "packaging/build_rpm.sh default:   ${RPM_SH_VER}"
+          echo "install.sh EMBEDDED_VERSION:      ${INSTALL_SH_VER}"
+          echo "install.ps1 EmbeddedVersion:      ${INSTALL_PS1_VER}"
 
-          if [[ -z "$WIN_VER" || -z "$LIN_VER" || -z "$APP_SH_VER" || -z "$RPM_SH_VER" ]]; then
+          if [[ -z "$WIN_VER" || -z "$LIN_VER" || -z "$APP_SH_VER" || -z "$RPM_SH_VER" || -z "$INSTALL_SH_VER" || -z "$INSTALL_PS1_VER" ]]; then
             echo "::error::Failed to parse version from one or more release files."
             exit 1
           fi
 
-          if [[ "$WIN_VER" != "$LIN_VER" || "$WIN_VER" != "$APP_SH_VER" || "$WIN_VER" != "$RPM_SH_VER" ]]; then
-            echo "::error::Version defaults differ (${WIN_VER}, ${LIN_VER}, ${APP_SH_VER}, ${RPM_SH_VER})."
+          if [[ "$WIN_VER" != "$LIN_VER" || "$WIN_VER" != "$APP_SH_VER" || "$WIN_VER" != "$RPM_SH_VER" || "$WIN_VER" != "$INSTALL_SH_VER" || "$WIN_VER" != "$INSTALL_PS1_VER" ]]; then
+            echo "::error::Version defaults differ (${WIN_VER}, ${LIN_VER}, ${APP_SH_VER}, ${RPM_SH_VER}, ${INSTALL_SH_VER}, ${INSTALL_PS1_VER})."
             exit 1
           fi
 

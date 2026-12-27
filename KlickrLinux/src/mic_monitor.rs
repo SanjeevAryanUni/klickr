@@ -1,22 +1,22 @@
 use std::fs;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::mic_parse::{is_alsa_capture_running, is_capture_pcm_dir_name, is_wpctl_capture_active};
+use crate::service::run_command_with_timeout;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
-/// `wpctl status` spawns a process (plus a reader thread); the cheap ALSA
-/// `/proc` check runs every poll, but wpctl is throttled to this cadence
-/// with its last result cached in between. Mic state changes are still
-/// noticed within ~3 s worst case, ~1.5 s when ALSA sees them.
+/// `wpctl status` spawns a short-lived process; the cheap ALSA `/proc` check
+/// runs every poll, while wpctl is throttled to this cadence with its last
+/// result cached in between. Mic state changes are noticed within ~3 s worst
+/// case, ~1.5 s when ALSA sees them.
 const WPCTL_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const WPCTL_TIMEOUT: Duration = Duration::from_secs(2);
-const WPCTL_POLL_STEP: Duration = Duration::from_millis(25);
+const WPCTL_STDOUT_LIMIT: usize = 512 * 1024;
 const PROC_ASOUND: &str = "/proc/asound";
 
 /// Polls ALSA kernel status and PipeWire `wpctl status` (strictly read-only)
@@ -39,7 +39,10 @@ impl MicMonitor {
             .name("klickr-mic-monitor".to_string())
             .spawn(move || {
                 let mut last_wpctl_check = Instant::now();
-                let mut last_wpctl_active = is_mic_active_wpctl();
+                let mut last_wpctl_active = is_mic_active_wpctl_with_stop(Some(&thread_stop));
+                if thread_stop.load(Ordering::Acquire) {
+                    return;
+                }
                 let mut last_state = is_mic_active_alsa() || last_wpctl_active;
                 mic_active.store(last_state, Ordering::Release);
                 if last_state {
@@ -59,7 +62,10 @@ impl MicMonitor {
 
                     if last_wpctl_check.elapsed() >= WPCTL_POLL_INTERVAL {
                         last_wpctl_check = Instant::now();
-                        last_wpctl_active = is_mic_active_wpctl();
+                        last_wpctl_active = is_mic_active_wpctl_with_stop(Some(&thread_stop));
+                        if thread_stop.load(Ordering::Acquire) {
+                            break;
+                        }
                     }
                     let current = is_mic_active_alsa() || last_wpctl_active;
                     if current != last_state {
@@ -147,61 +153,19 @@ pub fn is_mic_active_alsa() -> bool {
     false
 }
 
-fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let reader_handle = child.stdout.take().map(|mut out| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(WPCTL_POLL_STEP);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-
-    let status = status?;
-    if !status.success() {
-        return None;
-    }
-    let bytes = reader_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    Some(bytes)
-}
-
-fn probe_wpctl_status() -> Option<String> {
+fn probe_wpctl_status(stop_flag: Option<&AtomicBool>) -> Option<String> {
     let mut cmd = Command::new("wpctl");
     cmd.arg("status").env("LC_ALL", "C");
-    let bytes = run_command_with_timeout(&mut cmd, WPCTL_TIMEOUT)?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let out =
+        run_command_with_timeout(&mut cmd, WPCTL_TIMEOUT, WPCTL_STDOUT_LIMIT, 0, stop_flag).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-pub fn is_mic_active_wpctl() -> bool {
-    probe_wpctl_status()
+fn is_mic_active_wpctl_with_stop(stop_flag: Option<&AtomicBool>) -> bool {
+    probe_wpctl_status(stop_flag)
         .map(|text| is_wpctl_capture_active(&text))
         .unwrap_or(false)
 }
@@ -209,7 +173,7 @@ pub fn is_mic_active_wpctl() -> bool {
 /// Returns `(has_proc_asound, has_wpctl, mic_currently_active)` for `--doctor`.
 pub fn availability_summary() -> (bool, bool, bool) {
     let has_alsa = Path::new(PROC_ASOUND).is_dir();
-    let wpctl_out = probe_wpctl_status();
+    let wpctl_out = probe_wpctl_status(None);
     let has_wpctl = wpctl_out.is_some();
     let alsa_active = has_alsa && is_mic_active_alsa();
     let wpctl_active = wpctl_out
@@ -222,13 +186,16 @@ pub fn availability_summary() -> (bool, bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::RunCommandError;
 
     #[test]
     fn command_timeout_returns_output_for_fast_command() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "printf ok"]);
-        let out = run_command_with_timeout(&mut cmd, Duration::from_secs(2));
-        assert_eq!(out.as_deref(), Some(b"ok".as_slice()));
+        let out = run_command_with_timeout(&mut cmd, Duration::from_secs(2), 1024, 0, None)
+            .expect("fast command should succeed");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.as_slice(), b"ok");
     }
 
     #[test]
@@ -236,8 +203,52 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "sleep 5"]);
         let started = Instant::now();
-        let out = run_command_with_timeout(&mut cmd, Duration::from_millis(120));
-        assert!(out.is_none());
+        let res = run_command_with_timeout(&mut cmd, Duration::from_millis(120), 1024, 0, None);
+        assert!(matches!(res, Err(RunCommandError::Timeout)));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn command_drains_oversized_stdout_without_sigpipe_and_caps_buffer() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 600000 /dev/zero"]);
+        let out = run_command_with_timeout(
+            &mut cmd,
+            Duration::from_secs(3),
+            WPCTL_STDOUT_LIMIT,
+            0,
+            None,
+        )
+        .expect("oversized stdout should succeed without SIGPIPE");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), WPCTL_STDOUT_LIMIT);
+    }
+
+    #[test]
+    fn command_returns_after_exit_even_if_grandchild_holds_pipe() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf ok; sleep 5 &"]);
+        let started = Instant::now();
+        let out = run_command_with_timeout(&mut cmd, Duration::from_secs(2), 1024, 0, None)
+            .expect("should not hang on grandchild holding stdout");
+        assert_eq!(out.stdout.as_slice(), b"ok");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn command_aborts_promptly_when_stop_flag_is_set() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let h = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            stop_bg.store(true, Ordering::Release);
+        });
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let started = Instant::now();
+        let res = run_command_with_timeout(&mut cmd, Duration::from_secs(5), 1024, 0, Some(&stop));
+        let _ = h.join();
+        assert!(matches!(res, Err(RunCommandError::Stopped)));
+        assert!(started.elapsed() < Duration::from_millis(750));
     }
 }

@@ -95,6 +95,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
     private final class AudioGraph: @unchecked Sendable {
         let engine: AVAudioEngine
         let canonicalFormat: AVAudioFormat
+        let outputChannelCount: AVAudioChannelCount
         let masterMixer: AVAudioMixerNode
         let toneEQ: AVAudioUnitEQ
         let reverb: AVAudioUnitReverb
@@ -112,6 +113,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         init(
             engine: AVAudioEngine,
             canonicalFormat: AVAudioFormat,
+            outputChannelCount: AVAudioChannelCount,
             masterMixer: AVAudioMixerNode,
             toneEQ: AVAudioUnitEQ,
             reverb: AVAudioUnitReverb,
@@ -122,6 +124,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         ) {
             self.engine = engine
             self.canonicalFormat = canonicalFormat
+            self.outputChannelCount = outputChannelCount
             self.masterMixer = masterMixer
             self.toneEQ = toneEQ
             self.reverb = reverb
@@ -137,7 +140,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             return !isTornDown && ready && engine.isRunning
         }
 
-        func hardwareSampleRate() -> Double? {
+        func hardwareOutputFormat() -> (sampleRate: Double, channelCount: AVAudioChannelCount)? {
             lifecycleLock.lock()
             defer { lifecycleLock.unlock() }
             guard !isTornDown else { return nil }
@@ -145,7 +148,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             guard format.sampleRate >= 8000, format.sampleRate <= 192000, format.channelCount > 0 else {
                 return nil
             }
-            return format.sampleRate
+            return (format.sampleRate, format.channelCount)
         }
 
         func setConfigObserver(_ observer: NSObjectProtocol?) {
@@ -1125,7 +1128,9 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         engine.connect(masterMixer, to: toneEQ, format: canonicalFormat)
         engine.connect(toneEQ, to: reverb, format: canonicalFormat)
         engine.connect(reverb, to: peakLimiter, format: canonicalFormat)
-        engine.connect(peakLimiter, to: engine.outputNode, format: nil)
+        let mainMixer = engine.mainMixerNode
+        engine.connect(peakLimiter, to: mainMixer, format: canonicalFormat)
+        engine.connect(mainMixer, to: engine.outputNode, format: nil)
 
         var voices: [Voice] = []
         voices.reserveCapacity(Self.voiceCount)
@@ -1158,6 +1163,7 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
         let newGraph = AudioGraph(
             engine: engine,
             canonicalFormat: canonicalFormat,
+            outputChannelCount: hwFormat.channelCount,
             masterMixer: masterMixer,
             toneEQ: toneEQ,
             reverb: reverb,
@@ -1313,13 +1319,14 @@ public final class SoundEngine: ObservableObject, @unchecked Sendable {
             return
         }
 
-        guard let currentHardwareRate = activeGraph.hardwareSampleRate() else {
+        guard let currentHardware = activeGraph.hardwareOutputFormat() else {
             activeGraph.markUnavailable()
             scheduleBoundedRetryLockedOut()
             return
         }
 
-        if abs(currentHardwareRate - activeGraph.canonicalFormat.sampleRate) > 1.0 {
+        if abs(currentHardware.sampleRate - activeGraph.canonicalFormat.sampleRate) > 1.0
+            || currentHardware.channelCount != activeGraph.outputChannelCount {
             _ = buildAndInstallGraph(previous: activeGraph)
             return
         }

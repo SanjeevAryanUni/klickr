@@ -196,6 +196,18 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         let expectedGeneration: UInt64?
     }
 
+    private struct PendingDeferredPress: Sendable {
+        let id: UInt64
+        let epoch: UInt64
+        let group: KeyGroup
+        let settings: SettingsSnapshot
+        let timestamp: TimeInterval
+        let expectedGeneration: UInt64?
+        var isCompleted: Bool = false
+        var pressResult: VelocityResult? = nil
+        var deferredReleases: [DeferredRelease] = []
+    }
+
     private let classificationQueue = DispatchQueue(
         label: "com.klickr.velocity-classification",
         qos: .userInteractive
@@ -204,8 +216,9 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
     private let stateLock = NSLock()
     private var keyStateTracker = KeyStateTracker()
     private var lastPressTierByKeyCode: [UInt16: VelocityTier] = [:]
-    private var pendingDeferredPressCountByKeyCode: [UInt16: Int] = [:]
-    private var deferredReleasesByKeyCode: [UInt16: [DeferredRelease]] = [:]
+    private var trackerEpoch: UInt64 = 0
+    private var nextDeferredPressId: UInt64 = 0
+    private var pendingDeferredPressesByKeyCode: [UInt16: [PendingDeferredPress]] = [:]
     private var frontmostBundleId: String?
     private var frontmostAppName: String = "Current App"
     private var cachedStatus: MonitorStatus = .disabled
@@ -232,9 +245,22 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
     private var cancellables = Set<AnyCancellable>()
     private var workspaceObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+    private var sessionResignObserver: NSObjectProtocol?
+    private var screensSleepObserver: NSObjectProtocol?
     private var appActiveObserver: NSObjectProtocol?
 
     private init() {}
+
+    deinit {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        if let obs = workspaceObserver { wsCenter.removeObserver(obs) }
+        if let obs = wakeObserver { wsCenter.removeObserver(obs) }
+        if let obs = sessionResignObserver { wsCenter.removeObserver(obs) }
+        if let obs = screensSleepObserver { wsCenter.removeObserver(obs) }
+        if let obs = appActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
 
     private static let axTrustedCheckOptionPromptKey = "AXTrustedCheckOptionPrompt"
 
@@ -307,10 +333,11 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// Pure status resolution. In particular, when both permissions are granted
-    /// but the tap failed for a non-permission reason, this reports `.error`
-    /// (or the live paused/active state when the NSEvent fallback is listening)
-    /// instead of falsely claiming permissions are missing.
+    /// Pure status resolution. When `CGEvent.tapCreate` fails for a non-permission
+    /// reason with an explicit `tapErrorMessage` and no fallback, reports `.error`.
+    /// When the tap is absent and not starting (including when both permissions are
+    /// granted and macOS requires a relaunch), reports `.permissionRequired` so
+    /// `PopoverView` can display the Restart Required card.
     public static func resolveMonitorStatus(
         isEnabled: Bool,
         hasTap: Bool,
@@ -329,17 +356,10 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         if let tapErrorMessage, !hasTap && !hasFallback && !isTapStarting {
             return .error(tapErrorMessage)
         }
+        if !hasTap && !isTapStarting {
+            return .permissionRequired(accessibility: accessibility, inputMonitoring: inputMonitoring)
+        }
         if !hasTap && isTapStarting && !(accessibility && inputMonitoring) {
-            return .permissionRequired(accessibility: accessibility, inputMonitoring: inputMonitoring)
-        }
-        if !hasTap && !hasFallback && !isTapStarting {
-            if accessibility && inputMonitoring {
-                return .error("Keyboard listener couldn't start. Try restarting Klickr.")
-            }
-            return .permissionRequired(accessibility: accessibility, inputMonitoring: inputMonitoring)
-        }
-        if !hasTap && !isTapStarting && !(accessibility && inputMonitoring) {
-            // Fallback is listening, but global typing still needs permissions.
             return .permissionRequired(accessibility: accessibility, inputMonitoring: inputMonitoring)
         }
         if micActive {
@@ -418,9 +438,13 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         desiredTapEnabled = false
         let wsObs = workspaceObserver
         let wkObs = wakeObserver
+        let sessionResignObs = sessionResignObserver
+        let screensSleepObs = screensSleepObserver
         let activeObs = appActiveObserver
         workspaceObserver = nil
         wakeObserver = nil
+        sessionResignObserver = nil
+        screensSleepObserver = nil
         appActiveObserver = nil
         let runLoop = tapRunLoop
         tapRunLoop = nil
@@ -449,6 +473,12 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         if let obs = wkObs {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
+        if let obs = sessionResignObs {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let obs = screensSleepObs {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
         if let obs = activeObs {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -463,10 +493,10 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         SoundEngine.shared.invalidateQueuedPlayback()
 
         stateLock.lock()
+        trackerEpoch &+= 1
         keyStateTracker.reset()
         lastPressTierByKeyCode.removeAll()
-        pendingDeferredPressCountByKeyCode.removeAll()
-        deferredReleasesByKeyCode.removeAll()
+        pendingDeferredPressesByKeyCode.removeAll()
         lastLocalKeyDownTimestamp = -1
         lastLocalKeyDownCode = .max
         tapErrorMessage = nil
@@ -606,6 +636,22 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
             self?.handleSystemWake()
         }
 
+        let sessionResignObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSessionOrScreenInactive()
+        }
+
+        let screensSleepObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSessionOrScreenInactive()
+        }
+
         let activeObs = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -617,6 +663,8 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         lifecycleLock.lock()
         workspaceObserver = wsObs
         wakeObserver = wkObs
+        sessionResignObserver = sessionResignObs
+        screensSleepObserver = screensSleepObs
         appActiveObserver = activeObs
         lifecycleLock.unlock()
 
@@ -687,23 +735,32 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         refreshPermissionsAndStatus()
     }
 
+    private func handleSessionOrScreenInactive() {
+        resetTrackerState()
+        SoundEngine.shared.invalidateQueuedPlayback()
+    }
+
     private func resetTrackerState() {
         let currentFlags = Self.currentModifierFlags()
         stateLock.lock()
+        trackerEpoch &+= 1
         keyStateTracker.reset(initialModifierFlags: currentFlags)
         lastPressTierByKeyCode.removeAll()
-        pendingDeferredPressCountByKeyCode.removeAll()
-        deferredReleasesByKeyCode.removeAll()
+        pendingDeferredPressesByKeyCode.removeAll()
         stateLock.unlock()
     }
 
     private func resetTrackerStateIfNeeded() {
         let currentFlags = Self.currentModifierFlags()
         stateLock.lock()
-        let needsReset = !keyStateTracker.pressedKeys.isEmpty || !lastPressTierByKeyCode.isEmpty
+        let needsReset = !keyStateTracker.pressedKeys.isEmpty
+            || !lastPressTierByKeyCode.isEmpty
+            || !pendingDeferredPressesByKeyCode.isEmpty
         if needsReset {
+            trackerEpoch &+= 1
             keyStateTracker.reset(initialModifierFlags: currentFlags)
             lastPressTierByKeyCode.removeAll()
+            pendingDeferredPressesByKeyCode.removeAll()
         }
         stateLock.unlock()
     }
@@ -858,7 +915,9 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
                 if let source = source {
                     CFRunLoopAddSource(runLoop, source, .commonModes)
                 }
-                refreshEffectiveStatus()
+                DispatchQueue.main.async { [weak self] in
+                    self?.refreshEffectiveStatus()
+                }
 
                 CFRunLoopRun()
 
@@ -994,6 +1053,7 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         guard tapValid else { return }
 
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            resetTrackerState()
             if shouldListen {
                 ensureEventTapEnabled()
             }
@@ -1187,9 +1247,9 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
             // and flushed right after the press, preserving press/release order
             // and the remembered press tier.
             stateLock.lock()
-            let hasPendingPress = (pendingDeferredPressCountByKeyCode[keyCode] ?? 0) > 0
-            if hasPendingPress {
-                deferredReleasesByKeyCode[keyCode, default: []].append(
+            var attachedToPendingPress = false
+            if var queue = pendingDeferredPressesByKeyCode[keyCode], !queue.isEmpty {
+                queue[queue.count - 1].deferredReleases.append(
                     DeferredRelease(
                         group: group,
                         keyCode: keyCode,
@@ -1198,9 +1258,11 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
                         expectedGeneration: generation
                     )
                 )
+                pendingDeferredPressesByKeyCode[keyCode] = queue
+                attachedToPendingPress = true
             }
             stateLock.unlock()
-            if hasPendingPress {
+            if attachedToPendingPress {
                 return
             }
             emitPlay(
@@ -1225,7 +1287,19 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         if settings.velocityMode == .accelerometer
             && AccelerometerReader.shared.isHardwareSensorActive {
             stateLock.lock()
-            pendingDeferredPressCountByKeyCode[keyCode, default: 0] += 1
+            nextDeferredPressId &+= 1
+            let pressId = nextDeferredPressId
+            let pressEpoch = trackerEpoch
+            pendingDeferredPressesByKeyCode[keyCode, default: []].append(
+                PendingDeferredPress(
+                    id: pressId,
+                    epoch: pressEpoch,
+                    group: group,
+                    settings: settings,
+                    timestamp: timestamp,
+                    expectedGeneration: generation
+                )
+            )
             stateLock.unlock()
 
             let delay = AccelerometerReader.classificationDelay(
@@ -1235,6 +1309,8 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
             let isRepeat = decision.isRepeat
             classificationQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.completeDeferredPress(
+                    pressId: pressId,
+                    epoch: pressEpoch,
                     keyCode: keyCode,
                     group: group,
                     isRepeat: isRepeat,
@@ -1272,7 +1348,15 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         )
     }
 
+    private func isTrackerEpochCurrent(_ epoch: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return trackerEpoch == epoch
+    }
+
     private func completeDeferredPress(
+        pressId: UInt64,
+        epoch: UInt64,
         keyCode: UInt16,
         group: KeyGroup,
         isRepeat: Bool,
@@ -1280,11 +1364,17 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
         timestamp: TimeInterval,
         expectedGeneration: UInt64?
     ) {
-        // Re-check lifecycle and pause gates at play time: a mute / mic /
-        // secure-input / excluded-app transition inside the 10ms window wins.
+        // Re-check lifecycle, epoch, and pause gates before classifying so a
+        // pause/resume inside the 10ms window never pollutes cadence or pending state.
         guard isMonitorStarted(expectedGeneration: expectedGeneration),
-              isPlayableNow() else {
-            finishDeferredPress(keyCode: keyCode, pressTier: nil, playQueuedReleases: false)
+              isTrackerEpochCurrent(epoch) else {
+            if isTrackerEpochCurrent(epoch) {
+                finishDeferredPress(pressId: pressId, epoch: epoch, keyCode: keyCode, pressResult: nil)
+            }
+            return
+        }
+        guard isPlayableNow() else {
+            finishDeferredPress(pressId: pressId, epoch: epoch, keyCode: keyCode, pressResult: nil)
             return
         }
 
@@ -1296,56 +1386,71 @@ public final class KeystrokeMonitor: ObservableObject, @unchecked Sendable {
             settings: settings,
             isRepeat: isRepeat
         )
-        stateLock.lock()
-        lastPressTierByKeyCode[keyCode] = result.tier
-        stateLock.unlock()
-
-        emitPlay(
-            group: group,
-            phase: .press,
-            tier: result.tier,
-            keyCode: keyCode,
-            volumeMultiplier: result.volumeMultiplier,
-            impactG: result.impactG,
-            sourceDescription: result.sourceDescription,
-            settings: settings,
-            timestamp: timestamp,
-            expectedGeneration: expectedGeneration
-        )
-        finishDeferredPress(keyCode: keyCode, pressTier: result.tier, playQueuedReleases: true)
+        finishDeferredPress(pressId: pressId, epoch: epoch, keyCode: keyCode, pressResult: result)
     }
 
     private func finishDeferredPress(
+        pressId: UInt64,
+        epoch: UInt64,
         keyCode: UInt16,
-        pressTier: VelocityTier?,
-        playQueuedReleases: Bool
+        pressResult: VelocityResult?
     ) {
         stateLock.lock()
-        let remaining = max(0, (pendingDeferredPressCountByKeyCode[keyCode] ?? 1) - 1)
-        if remaining == 0 {
-            pendingDeferredPressCountByKeyCode.removeValue(forKey: keyCode)
-        } else {
-            pendingDeferredPressCountByKeyCode[keyCode] = remaining
+        guard trackerEpoch == epoch,
+              var queue = pendingDeferredPressesByKeyCode[keyCode],
+              let index = queue.firstIndex(where: { $0.id == pressId }) else {
+            stateLock.unlock()
+            return
         }
-        let queuedReleases = remaining == 0
-            ? (deferredReleasesByKeyCode.removeValue(forKey: keyCode) ?? [])
-            : []
+
+        queue[index].isCompleted = true
+        queue[index].pressResult = pressResult
+
+        var drained: [PendingDeferredPress] = []
+        while let first = queue.first, first.isCompleted {
+            drained.append(queue.removeFirst())
+        }
+
+        if queue.isEmpty {
+            pendingDeferredPressesByKeyCode.removeValue(forKey: keyCode)
+            if let last = drained.last, let result = last.pressResult, last.deferredReleases.isEmpty {
+                lastPressTierByKeyCode[keyCode] = result.tier
+            }
+        } else {
+            pendingDeferredPressesByKeyCode[keyCode] = queue
+        }
         stateLock.unlock()
 
-        guard playQueuedReleases else { return }
-        for release in queuedReleases {
+        for record in drained {
+            guard isTrackerEpochCurrent(epoch) else { return }
+            guard let result = record.pressResult else { continue }
             emitPlay(
-                group: release.group,
-                phase: .release,
-                tier: pressTier ?? .medium,
-                keyCode: release.keyCode,
-                volumeMultiplier: 1.0,
-                impactG: nil,
-                sourceDescription: "Release",
-                settings: release.settings,
-                timestamp: release.timestamp,
-                expectedGeneration: release.expectedGeneration
+                group: record.group,
+                phase: .press,
+                tier: result.tier,
+                keyCode: keyCode,
+                volumeMultiplier: result.volumeMultiplier,
+                impactG: result.impactG,
+                sourceDescription: result.sourceDescription,
+                settings: record.settings,
+                timestamp: record.timestamp,
+                expectedGeneration: record.expectedGeneration
             )
+            for release in record.deferredReleases {
+                guard isTrackerEpochCurrent(epoch) else { return }
+                emitPlay(
+                    group: release.group,
+                    phase: .release,
+                    tier: result.tier,
+                    keyCode: release.keyCode,
+                    volumeMultiplier: 1.0,
+                    impactG: nil,
+                    sourceDescription: "Release",
+                    settings: release.settings,
+                    timestamp: release.timestamp,
+                    expectedGeneration: release.expectedGeneration
+                )
+            }
         }
     }
 

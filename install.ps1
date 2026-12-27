@@ -183,6 +183,8 @@ function Invoke-Install {
     }
 
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("klickr-install-" + [Guid]::NewGuid().ToString('N'))
+    $stagingDir = $null
+    $backupDir = $null
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
     try {
@@ -227,27 +229,27 @@ function Invoke-Install {
 
         $stagingDir = Join-Path $parentDir (".Klickr.staging.$PID")
         $backupDir = Join-Path $parentDir (".Klickr.old.$PID")
-        if (Test-Path $stagingDir) { Remove-Item -Path $stagingDir -Recurse -Force }
+        if (Test-Path -LiteralPath $stagingDir) { Remove-Item -LiteralPath $stagingDir -Recurse -Force }
         New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
-        Copy-Item -Path (Join-Path $sourceRoot '*') -Destination $stagingDir -Recurse -Force
+        Get-ChildItem -LiteralPath $sourceRoot -Force | Copy-Item -Destination $stagingDir -Recurse -Force
 
-        if (Test-Path $InstallDir) {
-            if (Test-Path $backupDir) { Remove-Item -Path $backupDir -Recurse -Force }
-            Move-Item -Path $InstallDir -Destination $backupDir
+        if (Test-Path -LiteralPath $InstallDir) {
+            if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force }
+            Move-Item -LiteralPath $InstallDir -Destination $backupDir
             try {
-                Move-Item -Path $stagingDir -Destination $InstallDir
-                Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+                Move-Item -LiteralPath $stagingDir -Destination $InstallDir
+                Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
             } catch {
-                if (Test-Path $backupDir) {
-                    Move-Item -Path $backupDir -Destination $InstallDir -ErrorAction SilentlyContinue
+                if ((Test-Path -LiteralPath $backupDir) -and -not (Test-Path -LiteralPath $InstallDir)) {
+                    Move-Item -LiteralPath $backupDir -Destination $InstallDir -ErrorAction SilentlyContinue
                 }
-                if (Test-Path $stagingDir) {
-                    Remove-Item -Path $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $stagingDir) {
+                    Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
                 }
                 throw
             }
         } else {
-            Move-Item -Path $stagingDir -Destination $InstallDir
+            Move-Item -LiteralPath $stagingDir -Destination $InstallDir
         }
 
         if (-not (Test-Path $StartMenuDir)) {
@@ -276,8 +278,11 @@ function Invoke-Install {
         Write-Host '  - Press Ctrl+Shift+M to mute or resume anytime.'
         Write-Host '  - SmartScreen note: prebuilt releases are unsigned; if SmartScreen prompts on a manual download, choose "More info" -> "Run anyway".'
     } finally {
-        if (Test-Path $tempDir) {
-            Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        if ($null -ne $stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $tempDir) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 }

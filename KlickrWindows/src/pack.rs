@@ -54,13 +54,30 @@ pub struct SoundPack {
     pub directory: PathBuf,
     #[serde(skip)]
     pub is_custom: bool,
+    #[serde(skip)]
+    pub has_release_cached: bool,
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 impl SoundPack {
     /// Parses and validates a Schema v2 `manifest.json` inside `pack_dir`.
     pub fn load_from_dir(pack_dir: &Path, is_custom: bool) -> Option<Self> {
         let dir_meta = fs::symlink_metadata(pack_dir).ok()?;
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
             return None;
         }
         let canonical_dir = fs::canonicalize(pack_dir).ok()?;
@@ -71,7 +88,7 @@ impl SoundPack {
 
         let manifest_path = canonical_dir.join("manifest.json");
         let manifest_meta = fs::symlink_metadata(&manifest_path).ok()?;
-        if manifest_meta.file_type().is_symlink()
+        if is_symlink_or_reparse(&manifest_meta)
             || !manifest_meta.is_file()
             || manifest_meta.len() > MAX_MANIFEST_BYTES
         {
@@ -105,6 +122,11 @@ impl SoundPack {
             return None;
         }
 
+        // Cache once at load time so UI rendering never performs NTFS syscalls per frame.
+        pack.has_release_cached = KeyGroup::ALL
+            .iter()
+            .any(|g| !pack.sound_paths(*g, KeyPhase::Release).is_empty());
+
         Some(pack)
     }
 
@@ -113,9 +135,7 @@ impl SoundPack {
     }
 
     pub fn has_release_sounds(&self) -> bool {
-        KeyGroup::ALL
-            .iter()
-            .any(|g| !self.sound_paths(*g, KeyPhase::Release).is_empty())
+        self.has_release_cached
     }
 
     /// Resolves validated WAV paths for `(group, phase)` strictly inside `self.directory`.
@@ -183,7 +203,8 @@ fn lookup_keys(group: KeyGroup, phase: KeyPhase) -> &'static [&'static str] {
     }
 }
 
-/// Validates a custom pack ID against `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`.
+/// Validates a custom pack ID against `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`,
+/// rejecting Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`9`, `LPT1`–`9`).
 pub fn is_valid_pack_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
@@ -192,9 +213,38 @@ pub fn is_valid_pack_id(id: &str) -> bool {
     if !bytes[0].is_ascii_alphanumeric() {
         return false;
     }
-    bytes[1..]
+    if !bytes[1..]
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let upper = id.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Lexical safety check rejecting traversal, backslashes, drive letters, URL schemes,
@@ -237,7 +287,7 @@ pub fn resolve_safe_path(pack_dir: &Path, relative_path: &str) -> Option<PathBuf
         }
         cursor.push(segment);
         let meta = fs::symlink_metadata(&cursor).ok()?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             return None;
         }
     }
@@ -278,13 +328,13 @@ fn validate_pack_tree(root: &Path) -> Result<(), String> {
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("Failed to inspect '{}': {e}", path.display()))?;
             let file_type = meta.file_type();
-            if file_type.is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("symlink");
                 return Err(format!(
-                    "Symbolic links are not allowed inside sound packs ({name})."
+                    "Symbolic links and junctions are not allowed inside sound packs ({name})."
                 ));
             }
             if !file_type.is_file() && !file_type.is_dir() {
@@ -407,8 +457,8 @@ pub fn import_custom_pack_into(
 ) -> Result<SoundPack, String> {
     let dir_meta = fs::symlink_metadata(source_dir)
         .map_err(|_| format!("Selected folder is not readable: {}", source_dir.display()))?;
-    if dir_meta.file_type().is_symlink() {
-        return Err("Symbolic links cannot be imported as sound packs.".to_string());
+    if is_symlink_or_reparse(&dir_meta) {
+        return Err("Symbolic links and junctions cannot be imported as sound packs.".to_string());
     }
     if !dir_meta.is_dir() {
         return Err(format!(
@@ -425,7 +475,7 @@ pub fn import_custom_pack_into(
     let manifest_path = source_root.join("manifest.json");
     let manifest_meta = fs::symlink_metadata(&manifest_path)
         .map_err(|_| "This folder is missing a required manifest.json file.".to_string())?;
-    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
+    if is_symlink_or_reparse(&manifest_meta) || !manifest_meta.is_file() {
         return Err("manifest.json must be a regular file.".to_string());
     }
     if manifest_meta.len() > MAX_MANIFEST_BYTES {
@@ -529,12 +579,27 @@ pub fn import_custom_pack_into(
         return Err("Staged custom pack failed Schema v2 validation.".to_string());
     }
 
-    fs::rename(&staging_dir, &dest_dir)
+    rename_dir_with_retry(&staging_dir, &dest_dir)
         .map_err(|e| format!("Failed to finalize custom pack import: {e}"))?;
     cleanup.path = None;
 
     SoundPack::load_from_dir(&dest_dir, true)
         .ok_or_else(|| "Imported custom pack could not be loaded after install.".to_string())
+}
+
+fn rename_dir_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5u64 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < 4 && err.kind() == std::io::ErrorKind::PermissionDenied => {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
 /// Deletes a custom pack strictly inside `custom_packs_dir()`, rejecting invalid IDs,
@@ -566,7 +631,7 @@ pub fn delete_custom_pack_from(
 
     let root_meta = fs::symlink_metadata(custom_root)
         .map_err(|_| format!("Custom sound pack '{pack_id}' was not found."))?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+    if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
         return Err(format!("Custom sound pack '{pack_id}' was not found."));
     }
     let resolved_root = fs::canonicalize(custom_root)
@@ -579,7 +644,7 @@ pub fn delete_custom_pack_from(
 
     let meta = fs::symlink_metadata(&target)
         .map_err(|_| format!("Custom sound pack '{pack_id}' was not found."))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
         return Err(format!(
             "Refusing to delete non-directory or symbolic link '{pack_id}'."
         ));
@@ -663,7 +728,7 @@ pub fn load_packs_from_dir(root: &Path, is_custom: bool) -> Vec<SoundPack> {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
             continue;
         }
         let Ok(canonical_child) = fs::canonicalize(&path) else {
@@ -827,6 +892,10 @@ mod tests {
         assert!(!is_valid_pack_id("bad/id"));
         assert!(!is_valid_pack_id("bad id"));
         assert!(!is_valid_pack_id(&"a".repeat(65)));
+        assert!(!is_valid_pack_id("CON"));
+        assert!(!is_valid_pack_id("nul"));
+        assert!(!is_valid_pack_id("com1"));
+        assert!(!is_valid_pack_id("LPT9"));
     }
 
     #[test]

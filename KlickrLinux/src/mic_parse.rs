@@ -140,22 +140,19 @@ pub fn is_wpctl_capture_active(output: &str) -> bool {
 
         let lower = content.to_ascii_lowercase();
         let line_active = lower.contains("[active]");
+        let line_explicit_inactive = lower.contains("[paused]")
+            || lower.contains("[init]")
+            || lower.contains("[suspended]")
+            || lower.contains("[idle]")
+            || lower.contains("[error]");
+        let is_monitor_port = lower.contains("monitor_") || lower.contains(":monitor_");
 
-        if stream_dir == StreamDirection::Input {
-            if line_active {
-                return true;
-            }
-            continue;
-        }
-
-        // Flat WirePlumber `Streams:` layout without explicit `Input:`/`Output:` headers.
         let is_output_port = lower.contains("output_")
             || lower.contains("-> [audio/sink]")
             || lower.contains(":playback_");
         let is_capture_port = lower.contains("input_")
             || lower.contains("<- [audio/source]")
             || lower.contains(":capture_");
-        let is_monitor_port = lower.contains("monitor_") || lower.contains(":monitor_");
         let is_port_line = is_output_port
             || is_capture_port
             || is_monitor_port
@@ -164,8 +161,27 @@ pub fn is_wpctl_capture_active(output: &str) -> bool {
             || lower.contains(" > ")
             || lower.contains(" < ");
 
+        if stream_dir == StreamDirection::Input {
+            if is_port_line {
+                if !is_output_port
+                    && !is_monitor_port
+                    && (line_active || (!line_explicit_inactive && pending_stream_active))
+                {
+                    return true;
+                }
+            } else {
+                pending_stream_active = line_active;
+            }
+            continue;
+        }
+
+        // Flat WirePlumber `Streams:` layout without explicit `Input:`/`Output:` headers.
         if is_port_line {
-            if is_capture_port && !is_output_port && (line_active || pending_stream_active) {
+            if is_capture_port
+                && !is_output_port
+                && !is_monitor_port
+                && (line_active || (!line_explicit_inactive && pending_stream_active))
+            {
                 return true;
             }
         } else {
@@ -303,6 +319,44 @@ Audio
            63. output_FL        > Built-in Audio:playback_FL [active]
 ";
         assert!(!is_wpctl_capture_active(playback_only));
+
+        let monitor_only = "\
+PipeWire 'pipewire-0'
+Audio
+└─ Streams:
+       70. pavucontrol                          [active]
+           71. input_FL         < Built-in Audio:monitor_FL [active]
+";
+        assert!(!is_wpctl_capture_active(monitor_only));
+
+        let paused_under_active_header = "\
+PipeWire 'pipewire-0'
+Audio
+└─ Streams:
+       70. Zoom                                 [active]
+           71. input_MONO       < Built-in Audio:capture_MONO [paused]
+";
+        assert!(!is_wpctl_capture_active(paused_under_active_header));
+
+        let nested_monitor = "\
+PipeWire 'pipewire-0'
+Audio
+└─ Streams:
+       Input:
+           70. pavucontrol                      [active]
+               71. input_FL     < Built-in Audio:monitor_FL [active]
+";
+        assert!(!is_wpctl_capture_active(nested_monitor));
+
+        let nested_paused = "\
+PipeWire 'pipewire-0'
+Audio
+└─ Streams:
+       Input:
+           70. Zoom                             [active]
+               71. input_MONO   < Built-in Audio:capture_MONO [paused]
+";
+        assert!(!is_wpctl_capture_active(nested_paused));
     }
 
     #[test]

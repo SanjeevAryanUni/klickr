@@ -5,6 +5,7 @@
 //! `cargo test` runs on any OS.
 
 pub mod config;
+pub mod demo;
 pub mod dsp;
 pub mod keygroup;
 pub mod pack;

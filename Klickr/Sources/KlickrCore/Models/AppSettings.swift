@@ -117,6 +117,7 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
     private let snapshotLock = NSLock()
     private var cachedSnapshot: SettingsSnapshot
     private var isSyncingLaunchAtLogin = false
+    private var isUpdatingHotkeyPair = false
 
     private enum Keys {
         static let isEnabled = "isEnabled"
@@ -298,6 +299,7 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
                 hotkeyKeyCode = sanitized
                 return
             }
+            guard !isUpdatingHotkeyPair else { return }
             defaults.set(Int(sanitized), forKey: Keys.hotkeyKeyCode)
             commitSnapshot()
         }
@@ -310,6 +312,7 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
                 hotkeyModifiers = sanitized
                 return
             }
+            guard !isUpdatingHotkeyPair else { return }
             defaults.set(Int(sanitized), forKey: Keys.hotkeyModifiers)
             commitSnapshot()
         }
@@ -516,9 +519,25 @@ public final class AppSettings: ObservableObject, @unchecked Sendable {
         hardThresholdG = Self.defaultHardThresholdG
     }
 
+    public func setHotkey(keyCode: UInt32, modifiers: UInt32) {
+        let sanitizedCode = Self.sanitizeHotkeyKeyCode(keyCode)
+        let sanitizedMods = Self.sanitizeHotkeyModifiers(modifiers)
+        guard hotkeyKeyCode != sanitizedCode || hotkeyModifiers != sanitizedMods else {
+            return
+        }
+
+        isUpdatingHotkeyPair = true
+        hotkeyKeyCode = sanitizedCode
+        hotkeyModifiers = sanitizedMods
+        isUpdatingHotkeyPair = false
+
+        defaults.set(Int(sanitizedCode), forKey: Keys.hotkeyKeyCode)
+        defaults.set(Int(sanitizedMods), forKey: Keys.hotkeyModifiers)
+        commitSnapshot()
+    }
+
     public func resetHotkey() {
-        hotkeyKeyCode = Self.defaultHotkeyKeyCode
-        hotkeyModifiers = Self.defaultHotkeyModifiers
+        setHotkey(keyCode: Self.defaultHotkeyKeyCode, modifiers: Self.defaultHotkeyModifiers)
     }
 
     /// Resets audio, feel, and rule preferences to factory defaults while keeping macOS Login Item

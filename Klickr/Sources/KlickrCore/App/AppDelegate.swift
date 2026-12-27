@@ -381,8 +381,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         }
         .dropFirst()
         .receive(on: DispatchQueue.main)
-        .sink { [weak self] enabled, keyCode, modifiers in
-            self?.registerGlobalMuteHotkey(enabled: enabled, keyCode: keyCode, modifiers: modifiers)
+        .sink { [weak self] _, _, _ in
+            let snap = AppSettings.shared.snapshot()
+            self?.registerGlobalMuteHotkey(
+                enabled: snap.hotkeyEnabled,
+                keyCode: snap.hotkeyKeyCode,
+                modifiers: snap.hotkeyModifiers
+            )
         }
         .store(in: &cancellables)
 

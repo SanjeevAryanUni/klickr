@@ -8,34 +8,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-use evdev::{Device, InputEventKind, Key};
-
-/// evdev 0.12 has no `Device::set_nonblocking`; flip O_NONBLOCK via fcntl
-/// on the device fd so reader threads can poll the stop flag and be joined.
-fn set_device_nonblocking(device: &Device) -> std::io::Result<()> {
-    let fd = device.as_raw_fd();
-    // SAFETY: fd is owned by `device` and stays valid for this call;
-    // F_GETFL/F_SETFL only read/modify the file status flags.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
+use evdev::{Device, EventType, InputEventKind, Key};
 
 use klickr::config::AppConfig;
-use klickr::keygroup::{KeyEventDecision, KeyGroup, KeyPhase, KeyStateTracker};
+use klickr::keygroup::{vk, KeyEventDecision, KeyGroup, KeyPhase, KeyStateTracker};
 use klickr::velocity::{VelocityClassifier, VelocityResult, VelocityTier};
 
 use crate::evdev_map::evdev_to_vk;
 use crate::hotkey::MuteHotkeyTracker;
+use crate::service::set_fd_nonblocking;
 use crate::{AppState, AppStatus};
 
 const DEV_INPUT_DIR: &str = "/dev/input";
@@ -44,18 +27,36 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 /// re-opened. Opening every mouse/denied node every scan is pure waste;
 /// 15 s still notices a replugged keyboard or fixed permissions promptly.
 const NODE_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
-/// Reader poll cadence once the device is non-blocking. Short enough that
-/// added keystroke latency stays ~1 ms average, long enough to idle cheaply.
-const READER_POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// Fallback poll cadence only when `pipe2` creation fails (otherwise `libc::poll`
+/// blocks with 0 Hz idle wakeups and instant shutdown via the pipe).
+const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const SYN_DROPPED: u16 = 3;
 
 /// Reader thread handles with a joinable flag (false = detached fallback).
 type ReaderHandles = Arc<Mutex<Vec<(JoinHandle<()>, bool)>>>;
+
+const MOD_LCTRL: u8 = 1 << 0;
+const MOD_RCTRL: u8 = 1 << 1;
+const MOD_LSHIFT: u8 = 1 << 2;
+const MOD_RSHIFT: u8 = 1 << 3;
+
+fn vk_mod_bit(vk_code: u16) -> u8 {
+    match vk_code {
+        vk::LCONTROL => MOD_LCTRL,
+        vk::RCONTROL => MOD_RCTRL,
+        vk::LSHIFT => MOD_LSHIFT,
+        vk::RSHIFT => MOD_RSHIFT,
+        _ => 0,
+    }
+}
 
 pub struct TrackerState {
     keys: KeyStateTracker,
     velocity: VelocityClassifier,
     hotkey: MuteHotkeyTracker,
     active_velocities: HashMap<u16, VelocityResult>,
+    device_keys: HashMap<u64, HashSet<u16>>,
+    device_mods: HashMap<u64, u8>,
 }
 
 impl TrackerState {
@@ -65,6 +66,8 @@ impl TrackerState {
             velocity: VelocityClassifier::default(),
             hotkey: MuteHotkeyTracker::new(),
             active_velocities: HashMap::new(),
+            device_keys: HashMap::new(),
+            device_mods: HashMap::new(),
         }
     }
 
@@ -72,6 +75,207 @@ impl TrackerState {
         self.keys.reset();
         self.velocity.reset();
         self.active_velocities.clear();
+        self.device_keys.clear();
+    }
+
+    fn sync_hotkey_from_devices(&mut self) {
+        let mut combined = 0u8;
+        for bits in self.device_mods.values() {
+            combined |= *bits;
+        }
+        self.hotkey.set_modifiers(
+            (combined & MOD_LCTRL) != 0,
+            (combined & MOD_RCTRL) != 0,
+            (combined & MOD_LSHIFT) != 0,
+            (combined & MOD_RSHIFT) != 0,
+        );
+    }
+
+    fn disconnect_device(&mut self, device_id: u64, no_devices_left: bool) {
+        if let Some(released) = self.device_keys.remove(&device_id) {
+            for vk_code in released {
+                let held_elsewhere = self.device_keys.values().any(|ks| ks.contains(&vk_code));
+                if !held_elsewhere {
+                    let _ = self.keys.handle_key_up(vk_code, false, false);
+                    self.active_velocities.remove(&vk_code);
+                }
+            }
+        }
+        self.device_mods.remove(&device_id);
+        self.sync_hotkey_from_devices();
+        if no_devices_left {
+            self.reset_typing_state();
+        }
+    }
+
+    fn resync_device(&mut self, device_id: u64, held_vks: HashSet<u16>, track_typing: bool) {
+        let prev_keys = self.device_keys.remove(&device_id).unwrap_or_default();
+        for vk_code in prev_keys {
+            if track_typing && held_vks.contains(&vk_code) {
+                continue;
+            }
+            let held_elsewhere = self.device_keys.values().any(|ks| ks.contains(&vk_code));
+            if !held_elsewhere {
+                let _ = self.keys.handle_key_up(vk_code, false, false);
+                self.active_velocities.remove(&vk_code);
+            }
+        }
+
+        let mut mod_bits = 0u8;
+        for &vk_code in &held_vks {
+            mod_bits |= vk_mod_bit(vk_code);
+            if track_typing && !self.keys.is_pressed(vk_code) {
+                // Seed newly held keys silently without firing audio or mutating cadence EWMA.
+                let _ = self.keys.handle_key_down(vk_code, false, false);
+            }
+        }
+
+        if track_typing && !held_vks.is_empty() {
+            self.device_keys.insert(device_id, held_vks);
+        }
+        if mod_bits == 0 {
+            self.device_mods.remove(&device_id);
+        } else {
+            self.device_mods.insert(device_id, mod_bits);
+        }
+        self.sync_hotkey_from_devices();
+    }
+}
+
+struct StopPipe {
+    read_fd: OwnedFd,
+    write_fd: OwnedFd,
+    signaled: AtomicBool,
+}
+
+impl StopPipe {
+    fn new() -> std::io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element writable array; pipe2 sets O_CLOEXEC | O_NONBLOCK atomically.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: pipe2 returned two newly owned FDs: [0]=read, [1]=write.
+        let (read_fd, write_fd) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        Ok(Self {
+            read_fd,
+            write_fd,
+            signaled: AtomicBool::new(false),
+        })
+    }
+
+    fn read_raw_fd(&self) -> RawFd {
+        self.read_fd.as_raw_fd()
+    }
+
+    fn signal(&self) {
+        if self.signaled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let byte: u8 = 1;
+        let fd = self.write_fd.as_raw_fd();
+        loop {
+            // SAFETY: `fd` lives for `&self`; buffer is a valid 1-byte stack local.
+            let n = unsafe { libc::write(fd, (&byte as *const u8).cast::<libc::c_void>(), 1) };
+            if n >= 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            // EAGAIN/EWOULDBLOCK means bytes are already buffered, so readers are woken.
+            break;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StopSignal {
+    flag: Arc<AtomicBool>,
+    pipe: Option<Arc<StopPipe>>,
+}
+
+impl StopSignal {
+    fn new() -> Self {
+        let pipe = match StopPipe::new() {
+            Ok(p) => Some(Arc::new(p)),
+            Err(err) => {
+                eprintln!(
+                    "[klickr] Warning: failed to create evdev shutdown pipe ({err}); falling back to timed polling"
+                );
+                None
+            }
+        };
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            pipe,
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    fn read_raw_fd(&self) -> Option<RawFd> {
+        self.pipe.as_ref().map(|p| p.read_raw_fd())
+    }
+
+    fn has_pipe(&self) -> bool {
+        self.pipe.is_some()
+    }
+
+    fn signal(&self) {
+        // Set flag before writing to pipe so readers never miss a wakeup.
+        self.flag.store(true, Ordering::Release);
+        if let Some(ref p) = self.pipe {
+            p.signal();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollOutcome {
+    Ready,
+    Stop,
+    Disconnected,
+}
+
+fn poll_device_or_stop(device_fd: RawFd, stop_fd: RawFd) -> PollOutcome {
+    loop {
+        let mut fds = [
+            libc::pollfd {
+                fd: device_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` is a valid 2-element array living for the duration of the call.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return PollOutcome::Disconnected;
+        }
+        if rc == 0 {
+            continue;
+        }
+        if (fds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return PollOutcome::Stop;
+        }
+        if (fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return PollOutcome::Disconnected;
+        }
+        if (fds[0].revents & libc::POLLIN) != 0 {
+            return PollOutcome::Ready;
+        }
     }
 }
 
@@ -83,7 +287,7 @@ pub type SharedTracker = Arc<Mutex<TrackerState>>;
 /// so keystrokes always pass untouched to Wayland/X11 compositors. Never logs
 /// characters, key names, or typing contents.
 pub struct EvdevMonitor {
-    stop_flag: Arc<AtomicBool>,
+    stop_signal: StopSignal,
     wake_signal: Arc<(Mutex<bool>, Condvar)>,
     tracker: SharedTracker,
     scanner_handle: Option<JoinHandle<()>>,
@@ -95,14 +299,14 @@ pub struct EvdevMonitor {
 
 impl EvdevMonitor {
     pub fn start(state: Arc<AppState>) -> Self {
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_signal = StopSignal::new();
         let wake_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let tracker = Arc::new(Mutex::new(TrackerState::new()));
         let active_paths: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
         let reader_handles: ReaderHandles = Arc::new(Mutex::new(Vec::new()));
         let thread_readers = Arc::clone(&reader_handles);
 
-        let thread_stop = Arc::clone(&stop_flag);
+        let thread_stop = stop_signal.clone();
         let thread_wake = Arc::clone(&wake_signal);
         let thread_tracker = Arc::clone(&tracker);
 
@@ -121,7 +325,7 @@ impl EvdevMonitor {
             .ok();
 
         Self {
-            stop_flag,
+            stop_signal,
             wake_signal,
             tracker,
             scanner_handle,
@@ -134,7 +338,7 @@ impl EvdevMonitor {
     }
 
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
+        self.stop_signal.signal();
         let (lock, cvar) = &*self.wake_signal;
         if let Ok(mut guard) = lock.lock() {
             *guard = true;
@@ -143,12 +347,10 @@ impl EvdevMonitor {
         if let Some(handle) = self.scanner_handle.take() {
             let _ = handle.join();
         }
-        // Readers run non-blocking (see scanner_loop), so they observe the
-        // stop flag within READER_POLL_INTERVAL and can be joined cleanly:
-        // no leaked threads holding device FDs across an in-process restart.
-        // The rare reader whose device refused non-blocking mode is detached
-        // instead — it exits on the next event or at process termination,
-        // and joining it could hang shutdown forever.
+        // Readers wait in `libc::poll()` on `[device_fd, stop_pipe_rd]` and use
+        // non-blocking reads, so they wake immediately on shutdown and can be
+        // joined cleanly. A reader whose device refused O_NONBLOCK stays detached
+        // so it can never hang shutdown.
         let handles = self
             .reader_handles
             .lock()
@@ -193,7 +395,7 @@ fn is_keyboard_device(device: &Device) -> bool {
 
 fn scanner_loop(
     state: Arc<AppState>,
-    stop_flag: Arc<AtomicBool>,
+    stop_signal: StopSignal,
     wake_signal: Arc<(Mutex<bool>, Condvar)>,
     tracker: SharedTracker,
     active_paths: Arc<Mutex<HashSet<PathBuf>>>,
@@ -204,7 +406,7 @@ fn scanner_loop(
     // the 2 s hot-plug scan does not re-open every mouse/denied node forever.
     let mut skipped_nodes: HashMap<PathBuf, Instant> = HashMap::new();
 
-    while !stop_flag.load(Ordering::Acquire) {
+    while !stop_signal.is_stopped() {
         let mut denied_count = 0usize;
 
         if let Ok(entries) = fs::read_dir(DEV_INPUT_DIR) {
@@ -223,7 +425,7 @@ fn scanner_loop(
             skipped_nodes.retain(|_, checked| checked.elapsed() < NODE_RECHECK_INTERVAL);
 
             for path in paths {
-                if stop_flag.load(Ordering::Acquire) {
+                if stop_signal.is_stopped() {
                     return;
                 }
                 let already_active = active_paths
@@ -247,7 +449,7 @@ fn scanner_loop(
                         }
                         // Non-blocking reads let stop() join reader threads
                         // instead of leaking them blocked in kernel read().
-                        let joinable = match set_device_nonblocking(&device) {
+                        let joinable = match set_fd_nonblocking(device.as_raw_fd()) {
                             Ok(()) => true,
                             Err(err) => {
                                 eprintln!(
@@ -269,8 +471,13 @@ fn scanner_loop(
                         eprintln!("[klickr] Listening on {} (read-only)", path.display());
                         warned_permission = false;
 
+                        let next_device_id = {
+                            use std::sync::atomic::AtomicU64;
+                            static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+                            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+                        };
                         let r_state = Arc::clone(&state);
-                        let r_stop = Arc::clone(&stop_flag);
+                        let r_stop = stop_signal.clone();
                         let r_tracker = Arc::clone(&tracker);
                         let r_active = Arc::clone(&active_paths);
                         let path_for_cleanup = path.clone();
@@ -279,7 +486,15 @@ fn scanner_loop(
                         let spawn_res = thread::Builder::new()
                             .name("klickr-evdev-read".to_string())
                             .spawn(move || {
-                                reader_loop(device, r_path, r_state, r_stop, r_tracker, r_active);
+                                reader_loop(
+                                    next_device_id,
+                                    device,
+                                    r_path,
+                                    r_state,
+                                    r_stop,
+                                    r_tracker,
+                                    r_active,
+                                );
                             });
                         match spawn_res {
                             Ok(handle) => {
@@ -321,7 +536,7 @@ fn scanner_loop(
 
         let (lock, cvar) = &*wake_signal;
         if let Ok(guard) = lock.lock() {
-            if !*guard && !stop_flag.load(Ordering::Acquire) {
+            if !*guard && !stop_signal.is_stopped() {
                 let _ = cvar.wait_timeout(guard, SCAN_INTERVAL);
             }
         }
@@ -329,23 +544,36 @@ fn scanner_loop(
 }
 
 fn reader_loop(
+    device_id: u64,
     mut device: Device,
     path: PathBuf,
     state: Arc<AppState>,
-    stop_flag: Arc<AtomicBool>,
+    stop_signal: StopSignal,
     tracker: SharedTracker,
     active_paths: Arc<Mutex<HashSet<PathBuf>>>,
 ) {
     loop {
-        if stop_flag.load(Ordering::Acquire) {
+        if stop_signal.is_stopped() {
             break;
         }
+        if let Some(stop_fd) = stop_signal.read_raw_fd() {
+            match poll_device_or_stop(device.as_raw_fd(), stop_fd) {
+                PollOutcome::Ready => {}
+                PollOutcome::Stop | PollOutcome::Disconnected => break,
+            }
+        }
+
+        let mut saw_syn_dropped = false;
         match device.fetch_events() {
             Ok(events) => {
-                if stop_flag.load(Ordering::Acquire) {
+                if stop_signal.is_stopped() {
                     break;
                 }
                 for ev in events {
+                    if ev.event_type() == EventType::SYNCHRONIZATION && ev.code() == SYN_DROPPED {
+                        saw_syn_dropped = true;
+                        break;
+                    }
                     if let InputEventKind::Key(_) = ev.kind() {
                         let (is_down, is_repeat) = match ev.value() {
                             0 => (false, false),
@@ -353,31 +581,61 @@ fn reader_loop(
                             2 => (true, true),
                             _ => continue,
                         };
-                        handle_key_event(&state, &tracker, ev.code(), is_down, is_repeat);
+                        handle_key_event(
+                            device_id,
+                            &state,
+                            &tracker,
+                            ev.code(),
+                            is_down,
+                            is_repeat,
+                        );
                     }
                 }
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                // Non-blocking device: brief poll so stop() can join us.
-                thread::sleep(READER_POLL_INTERVAL);
+                if stop_signal.has_pipe() {
+                    continue;
+                }
+                thread::sleep(FALLBACK_POLL_INTERVAL);
             }
             Err(_) => {
                 // Device disconnected (e.g. ENODEV on USB unplug).
                 break;
             }
         }
+
+        // Handle kernel queue overrun after `events` releases its `&mut device` borrow.
+        if saw_syn_dropped && !stop_signal.is_stopped() {
+            let held_vks: HashSet<u16> = match device.get_key_state() {
+                Ok(keys) => keys.iter().filter_map(|k| evdev_to_vk(k.0)).collect(),
+                Err(_) => HashSet::new(),
+            };
+            let cfg = state.config_snapshot_arc();
+            let track_typing = cfg.is_enabled && !(cfg.auto_mute_on_mic && state.is_mic_active());
+            if let Ok(mut guard) = tracker.lock() {
+                guard.resync_device(device_id, held_vks, track_typing);
+            }
+        }
     }
 
-    if let Ok(mut set) = active_paths.lock() {
-        set.remove(&path);
+    let no_devices_left = active_paths
+        .lock()
+        .map(|mut set| {
+            set.remove(&path);
+            set.is_empty()
+        })
+        .unwrap_or(false);
+    if let Ok(mut guard) = tracker.lock() {
+        guard.disconnect_device(device_id, no_devices_left);
     }
-    if !stop_flag.load(Ordering::Acquire) {
+    if !stop_signal.is_stopped() {
         eprintln!("[klickr] Input device disconnected: {}", path.display());
     }
 }
 
 fn handle_key_event(
+    device_id: u64,
     state: &Arc<AppState>,
     tracker: &SharedTracker,
     evdev_code: u16,
@@ -394,8 +652,36 @@ fn handle_key_event(
         return;
     };
 
-    // Always track Ctrl+Shift+M modifier state so the hotkey can both mute and unmute.
-    let hotkey_triggered = guard.hotkey.process(vk_code, is_down, is_repeat);
+    // Track per-device held keys and modifiers so unplugging a secondary node
+    // never drops keys or hotkey modifiers still held on another keyboard.
+    if !is_repeat {
+        if is_down {
+            guard
+                .device_keys
+                .entry(device_id)
+                .or_default()
+                .insert(vk_code);
+        } else if let Some(ks) = guard.device_keys.get_mut(&device_id) {
+            ks.remove(&vk_code);
+        }
+        let mod_bit = vk_mod_bit(vk_code);
+        if mod_bit != 0 {
+            let entry = guard.device_mods.entry(device_id).or_insert(0);
+            if is_down {
+                *entry |= mod_bit;
+            } else {
+                *entry &= !mod_bit;
+            }
+            guard.sync_hotkey_from_devices();
+        }
+    }
+
+    // Check Ctrl+Shift+M using aggregated multi-device modifier state.
+    let hotkey_triggered = if vk_code == vk::M {
+        guard.hotkey.process(vk_code, is_down, is_repeat)
+    } else {
+        false
+    };
     if cfg.hotkey_enabled && hotkey_triggered {
         let target_enabled = !cfg.is_enabled;
         if !target_enabled {
@@ -586,7 +872,46 @@ fn current_user_in_input_group() -> bool {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
-    use klickr::keygroup::vk;
+
+    #[test]
+    fn resync_device_preserves_other_devices_and_seeds_held_keys_silently() {
+        let mut guard = TrackerState::new();
+        let cfg = AppConfig::default();
+
+        // Device 1 holds A and LCTRL; Device 2 holds S and LSHIFT.
+        let (_, _) = classify_key_decision(&mut guard, vk::A, true, false, 1.0, &cfg).unwrap();
+        guard.device_keys.entry(1).or_default().insert(vk::A);
+        guard.device_mods.insert(1, MOD_LCTRL);
+        let (_, _) = classify_key_decision(&mut guard, vk::S, true, false, 1.1, &cfg).unwrap();
+        guard.device_keys.entry(2).or_default().insert(vk::S);
+        guard.device_mods.insert(2, MOD_LSHIFT);
+        guard.sync_hotkey_from_devices();
+        let ewma_before = guard.velocity.ewma_interval();
+
+        // Resync Device 1: A dropped, D newly held, LCTRL dropped.
+        let mut held = HashSet::new();
+        held.insert(vk::D);
+        guard.resync_device(1, held, true);
+
+        assert!(!guard.keys.is_pressed(vk::A));
+        assert!(guard.keys.is_pressed(vk::D));
+        assert!(guard.keys.is_pressed(vk::S));
+        assert!((guard.velocity.ewma_interval() - ewma_before).abs() < 1e-12);
+        // Device 2's LSHIFT must remain active; Device 1's LCTRL must be cleared.
+        assert!(!guard.hotkey.process(vk::M, true, false));
+    }
+
+    #[test]
+    fn stop_pipe_wakes_poll_immediately() {
+        let stop = StopSignal::new();
+        let stop_fd = stop.read_raw_fd().expect("pipe2 should succeed on Linux");
+        let idle = StopPipe::new().expect("idle pipe");
+        stop.signal();
+        assert_eq!(
+            poll_device_or_stop(idle.read_raw_fd(), stop_fd),
+            PollOutcome::Stop
+        );
+    }
 
     #[test]
     fn key_up_reuses_press_velocity_and_does_not_mutate_ewma() {

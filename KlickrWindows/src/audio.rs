@@ -12,9 +12,17 @@ use crate::state::AppState;
 
 const DEVICE_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutputSignature {
+    device_name: Option<String>,
+    sample_rate: u32,
+    channels: u16,
+    sample_format: SampleFormat,
+}
+
 /// Owns the WASAPI shared-mode output stream on a dedicated supervisor thread.
 /// Automatically rebuilds the stream with bounded backoff when the default output
-/// device errors or disconnects (e.g., Bluetooth headset plug/unplug).
+/// device errors, changes format, wakes from sleep, or disconnects.
 pub struct AudioOutput {
     stop_flag: Arc<AtomicBool>,
     rebuild_signal: Arc<(Mutex<bool>, Condvar)>,
@@ -39,6 +47,10 @@ impl AudioOutput {
             rebuild_signal,
             handle,
         }
+    }
+
+    pub fn rebuild_handle(&self) -> Arc<(Mutex<bool>, Condvar)> {
+        Arc::clone(&self.rebuild_signal)
     }
 
     pub fn stop(&mut self) {
@@ -76,24 +88,45 @@ fn supervisor_loop(
             }
         }
 
-        let (stream, active_device_name) =
-            match build_default_stream(Arc::clone(&state), Arc::clone(&rebuild_signal)) {
-                Ok((stream, device_name)) => {
+        let (stream, active_sig) =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_default_stream(Arc::clone(&state), Arc::clone(&rebuild_signal))
+            })) {
+                Ok(Ok((stream, sig))) => {
                     backoff = Duration::from_millis(500);
-                    state.set_audio_device_name(device_name.clone());
-                    state.set_audio_error(None);
-                    (stream, device_name)
+                    state.set_audio_device_name(sig.device_name.clone());
+                    let rebuild_already_pending =
+                        rebuild_signal.0.lock().map(|g| *g).unwrap_or(false);
+                    if !rebuild_already_pending {
+                        state.set_audio_error(None);
+                    }
+                    (stream, sig)
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     state.set_audio_device_name(None);
                     state.set_audio_error(Some(err));
+                    if let Ok(mut needs_rebuild) = rebuild_signal.0.lock() {
+                        *needs_rebuild = false;
+                    }
+                    wait_for_signal_or_timeout(&stop_flag, &rebuild_signal, backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                    continue;
+                }
+                Err(_) => {
+                    state.set_audio_device_name(None);
+                    state.set_audio_error(Some(
+                        "Audio device query failed transiently — retrying".to_string(),
+                    ));
+                    if let Ok(mut needs_rebuild) = rebuild_signal.0.lock() {
+                        *needs_rebuild = false;
+                    }
                     wait_for_signal_or_timeout(&stop_flag, &rebuild_signal, backoff);
                     backoff = (backoff * 2).min(Duration::from_secs(5));
                     continue;
                 }
             };
 
-        // Wait with ~0% CPU until stop_flag, stream error, or 2s default output device switch.
+        // Wait with ~0% CPU until stop_flag, stream error, sleep/wake rebuild, or 2s output switch.
         let (lock, cvar) = &*rebuild_signal;
         let Ok(mut guard) = lock.lock() else {
             break;
@@ -109,10 +142,11 @@ fn supervisor_loop(
             }
             if wait_res.timed_out() {
                 drop(guard);
-                let changed = device_name_changed(
-                    active_device_name.as_deref(),
-                    current_default_output_device_name().as_deref(),
-                );
+                state.mixer.drain_retired();
+                let current = std::panic::catch_unwind(current_default_output_signature)
+                    .ok()
+                    .flatten();
+                let changed = output_signature_changed(&active_sig, current.as_ref());
                 guard = match lock.lock() {
                     Ok(g) => g,
                     Err(_) => return,
@@ -134,14 +168,26 @@ fn supervisor_loop(
     }
 }
 
-fn current_default_output_device_name() -> Option<String> {
-    cpal::default_host()
-        .default_output_device()
-        .and_then(|d| d.name().ok())
+fn current_default_output_signature() -> Option<OutputSignature> {
+    let device = cpal::default_host().default_output_device()?;
+    let device_name = device.name().ok();
+    let supported = device.default_output_config().ok()?;
+    let sample_format = supported.sample_format();
+    let cfg: StreamConfig = supported.into();
+    Some(OutputSignature {
+        device_name,
+        sample_rate: cfg.sample_rate.0,
+        channels: cfg.channels,
+        sample_format,
+    })
 }
 
-fn device_name_changed(active: Option<&str>, current: Option<&str>) -> bool {
-    active != current
+fn output_signature_changed(active: &OutputSignature, current: Option<&OutputSignature>) -> bool {
+    match current {
+        Some(sig) => sig != active,
+        // Ignore transient query blips; genuine disconnects fire `err_fn`.
+        None => false,
+    }
 }
 
 fn wait_for_signal_or_timeout(
@@ -160,7 +206,7 @@ fn wait_for_signal_or_timeout(
 fn build_default_stream(
     state: Arc<AppState>,
     rebuild_signal: Arc<(Mutex<bool>, Condvar)>,
-) -> Result<(Stream, Option<String>), String> {
+) -> Result<(Stream, OutputSignature), String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -174,17 +220,23 @@ fn build_default_stream(
     let config: StreamConfig = supported.into();
     let sample_rate = config.sample_rate.0;
     let channels = (config.channels as usize).max(1);
+    let sig = OutputSignature {
+        device_name,
+        sample_rate,
+        channels: config.channels,
+        sample_format,
+    };
     let mixer = Arc::clone(&state.mixer);
 
     let err_state = Arc::clone(&state);
     let err_signal = Arc::clone(&rebuild_signal);
     let err_fn = move |err: cpal::StreamError| {
-        err_state.set_audio_error(Some(format!("Audio stream disconnected: {}", err)));
         let (lock, cvar) = &*err_signal;
         if let Ok(mut guard) = lock.lock() {
             *guard = true;
             cvar.notify_all();
         }
+        err_state.set_audio_error(Some(format!("Audio stream disconnected: {}", err)));
     };
 
     let stream = match sample_format {
@@ -198,12 +250,25 @@ fn build_default_stream(
                 None,
             )
             .map_err(|e| format!("Failed to open audio stream: {}", e))?,
+        SampleFormat::U8 => device
+            .build_output_stream(
+                &config,
+                move |data: &mut [u8], _| {
+                    render_converted(data, channels, sample_rate, &mixer, |s| {
+                        let norm = (s.clamp(-1.0, 1.0) + 1.0) * 0.5;
+                        (norm * u8::MAX as f32).round() as u8
+                    });
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to open audio stream: {}", e))?,
         SampleFormat::I16 => device
             .build_output_stream(
                 &config,
                 move |data: &mut [i16], _| {
                     render_converted(data, channels, sample_rate, &mixer, |s| {
-                        (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+                        (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
                     });
                 },
                 err_fn,
@@ -216,7 +281,7 @@ fn build_default_stream(
                 move |data: &mut [u16], _| {
                     render_converted(data, channels, sample_rate, &mixer, |s| {
                         let norm = (s.clamp(-1.0, 1.0) + 1.0) * 0.5;
-                        (norm * u16::MAX as f32) as u16
+                        (norm * u16::MAX as f32).round() as u16
                     });
                 },
                 err_fn,
@@ -235,13 +300,25 @@ fn build_default_stream(
                 None,
             )
             .map_err(|e| format!("Failed to open audio stream: {}", e))?,
+        SampleFormat::I64 => device
+            .build_output_stream(
+                &config,
+                move |data: &mut [i64], _| {
+                    render_converted(data, channels, sample_rate, &mixer, |s| {
+                        (s.clamp(-1.0, 1.0) as f64 * i64::MAX as f64) as i64
+                    });
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Failed to open audio stream: {}", e))?,
         other => return Err(format!("Unsupported audio sample format: {:?}", other)),
     };
 
     stream
         .play()
         .map_err(|e| format!("Failed to start audio stream: {}", e))?;
-    Ok((stream, device_name))
+    Ok((stream, sig))
 }
 
 /// Zero-allocation chunked format converter using a fixed stack scratch buffer.
@@ -312,17 +389,32 @@ mod tests {
     }
 
     #[test]
-    fn device_name_changed_detects_endpoint_switches() {
-        assert!(!device_name_changed(
-            Some("Speakers (Realtek)"),
-            Some("Speakers (Realtek)")
-        ));
-        assert!(!device_name_changed(None, None));
-        assert!(device_name_changed(
-            Some("Speakers (Realtek)"),
-            Some("Headphones (Sony WH-1000XM5)")
-        ));
-        assert!(device_name_changed(Some("Speakers (Realtek)"), None));
-        assert!(device_name_changed(None, Some("Headphones (USB)")));
+    fn output_signature_changed_detects_endpoint_and_format_switches() {
+        let base = OutputSignature {
+            device_name: Some("Speakers (Realtek)".to_string()),
+            sample_rate: 48_000,
+            channels: 2,
+            sample_format: SampleFormat::F32,
+        };
+        assert!(!output_signature_changed(&base, Some(&base)));
+        assert!(!output_signature_changed(&base, None));
+
+        let diff_dev = OutputSignature {
+            device_name: Some("Headphones (USB)".to_string()),
+            ..base.clone()
+        };
+        assert!(output_signature_changed(&base, Some(&diff_dev)));
+
+        let diff_rate = OutputSignature {
+            sample_rate: 44_100,
+            ..base.clone()
+        };
+        assert!(output_signature_changed(&base, Some(&diff_rate)));
+
+        let diff_fmt = OutputSignature {
+            sample_format: SampleFormat::I16,
+            ..base.clone()
+        };
+        assert!(output_signature_changed(&base, Some(&diff_fmt)));
     }
 }
